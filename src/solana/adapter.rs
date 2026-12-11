@@ -6,15 +6,20 @@ use crate::solana::encode_base58;
 
 pub const SPL_MINT_ACCOUNT_LEN: usize = 82;
 pub const SPL_TOKEN_ACCOUNT_LEN: usize = 165;
+pub const STAKE_ACCOUNT_LEN: usize = 200;
 pub const SPL_MULTISIG_ACCOUNT_LEN: usize = 355;
 pub const PROGRAM_DATA_HEADER_LEN: usize = 45;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdapterError {
     InvalidAccountLength { expected_min: usize, actual: usize },
+    InvalidExactAccountLength { expected: usize, actual: usize },
     UninitializedAccount,
     InvalidBooleanByte(u8),
     InvalidCOptionTag(u32),
+    InvalidStakeStateTag(u32),
+    UnsupportedStakeState(u32),
+    InvalidWarmupCooldownRate,
     InvalidProgramDataTag(u32),
     InvalidMultisigThreshold { m: u8, n: u8 },
 }
@@ -29,12 +34,28 @@ impl fmt::Display for AdapterError {
                 f,
                 "invalid Solana account length: expected at least {expected_min} bytes, got {actual}"
             ),
+            Self::InvalidExactAccountLength { expected, actual } => write!(
+                f,
+                "invalid Solana account length: expected exactly {expected} bytes, got {actual}"
+            ),
             Self::UninitializedAccount => write!(f, "Solana account is uninitialized"),
             Self::InvalidBooleanByte(b) => {
                 write!(f, "invalid boolean byte {b} (expected 0 or 1)")
             }
             Self::InvalidCOptionTag(tag) => {
                 write!(f, "invalid COption discriminant {tag} (expected 0 or 1)")
+            }
+            Self::InvalidStakeStateTag(tag) => {
+                write!(
+                    f,
+                    "unexpected Solana StakeStateV2 discriminant {tag} (expected 0..=3)"
+                )
+            }
+            Self::UnsupportedStakeState(tag) => {
+                write!(f, "unsupported Solana StakeStateV2 variant {tag}")
+            }
+            Self::InvalidWarmupCooldownRate => {
+                write!(f, "invalid or non-finite Stake warmup/cooldown rate")
             }
             Self::InvalidProgramDataTag(tag) => {
                 write!(f, "unexpected BPF Upgradeable Loader tag {tag} (expected 3)")
@@ -57,6 +78,61 @@ pub struct ParsedMintAccount {
     pub permanent_delegate: Option<String>,
     pub mint_close_authority: Option<String>,
     pub has_unsupported_extensions: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StakeAccountVariant {
+    Initialized,
+    Stake,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParsedStakeAccount {
+    pub variant: StakeAccountVariant,
+    pub rent_exempt_reserve: u64,
+    pub staker: String,
+    pub withdrawer: String,
+    pub lockup_unix_timestamp: i64,
+    pub lockup_epoch: u64,
+    pub lockup_custodian: Option<String>,
+    pub voter_pubkey: Option<String>,
+    pub delegated_stake: u64,
+    pub activation_epoch: Option<u64>,
+    pub deactivation_epoch: Option<u64>,
+    pub warmup_cooldown_rate: Option<f64>,
+    pub credits_observed: Option<u64>,
+    pub stake_flags: u8,
+}
+
+impl ParsedStakeAccount {
+    /// Returns true if the time or epoch lockup is currently in force at the given chain clock.
+    pub fn is_locked_at(&self, current_unix_timestamp: i64, current_epoch: u64) -> bool {
+        self.lockup_unix_timestamp > current_unix_timestamp || self.lockup_epoch > current_epoch
+    }
+
+    /// Evaluates withdrawal authorization accounting for active lockups and custodian override.
+    pub fn can_withdraw_at(
+        &self,
+        current_unix_timestamp: i64,
+        current_epoch: u64,
+        withdrawer_signed: bool,
+        custodian_signed: bool,
+    ) -> bool {
+        if !withdrawer_signed {
+            return false;
+        }
+        if self.is_locked_at(current_unix_timestamp, current_epoch) {
+            return self.lockup_custodian.is_some() && custodian_signed;
+        }
+        true
+    }
+
+    /// Checks whether a delegated account's warmup/cooldown rate matches Solana's canonical
+    /// protocol constants (0.25 pre-SIMD-0075 or 0.09 post-SIMD-0075).
+    pub fn is_canonical_solana_rate(&self) -> Option<bool> {
+        self.warmup_cooldown_rate
+            .map(|r| (r - 0.25).abs() <= f64::EPSILON || (r - 0.09).abs() <= f64::EPSILON)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,7 +207,6 @@ pub fn parse_spl_mint_account(data: &[u8]) -> Result<ParsedMintAccount, AdapterE
 
     if data.len() > SPL_MINT_ACCOUNT_LEN {
         if data.get(SPL_TOKEN_ACCOUNT_LEN) != Some(&1) {
-            // Token-2022 Mint requires padding to offset 165 and AccountType::Mint (1) at offset 165
             has_unsupported_extensions = true;
         } else {
             let mut seen_perm_delegate = false;
@@ -148,7 +223,6 @@ pub fn parse_spl_mint_account(data: &[u8]) -> Result<ParsedMintAccount, AdapterE
                 let value_start = cursor + 4;
 
                 if ext_type == 0 {
-                    // Uninitialized padding terminator is valid only with zero length and trailing zeros
                     if ext_len != 0 || data[value_start..].iter().any(|&b| b != 0) {
                         has_unsupported_extensions = true;
                     }
@@ -165,7 +239,6 @@ pub fn parse_spl_mint_account(data: &[u8]) -> Result<ParsedMintAccount, AdapterE
                 }
 
                 match (ext_type, ext_len) {
-                    // ExtensionType::MintCloseAuthority = 3 (exact 32-byte value)
                     (3, 32) => {
                         if seen_close_authority {
                             has_unsupported_extensions = true;
@@ -177,7 +250,6 @@ pub fn parse_spl_mint_account(data: &[u8]) -> Result<ParsedMintAccount, AdapterE
                             }
                         }
                     }
-                    // ExtensionType::PermanentDelegate = 12 (exact 32-byte value)
                     (12, 32) => {
                         if seen_perm_delegate {
                             has_unsupported_extensions = true;
@@ -189,7 +261,6 @@ pub fn parse_spl_mint_account(data: &[u8]) -> Result<ParsedMintAccount, AdapterE
                             }
                         }
                     }
-                    // Unrecognized extension type OR malformed length on a recognized extension
                     _ => {
                         has_unsupported_extensions = true;
                     }
@@ -209,6 +280,85 @@ pub fn parse_spl_mint_account(data: &[u8]) -> Result<ParsedMintAccount, AdapterE
         mint_close_authority,
         has_unsupported_extensions,
     })
+}
+
+/// Pure byte-layout parser for a 200-byte Solana `StakeStateV2` account.
+/// Note: Callers must verify `owner == Stake11111111111111111111111111111111111111` before trusting.
+pub fn parse_stake_account(data: &[u8]) -> Result<ParsedStakeAccount, AdapterError> {
+    if data.len() != STAKE_ACCOUNT_LEN {
+        return Err(AdapterError::InvalidExactAccountLength {
+            expected: STAKE_ACCOUNT_LEN,
+            actual: data.len(),
+        });
+    }
+
+    let state_tag = u32::from_le_bytes(data[0..4].try_into().unwrap());
+    let variant = match state_tag {
+        0 => return Err(AdapterError::UninitializedAccount),
+        1 => StakeAccountVariant::Initialized,
+        2 => StakeAccountVariant::Stake,
+        3 => return Err(AdapterError::UnsupportedStakeState(3)),
+        other => return Err(AdapterError::InvalidStakeStateTag(other)),
+    };
+
+    let rent_exempt_reserve = u64::from_le_bytes(data[4..12].try_into().unwrap());
+    let staker = read_pubkey(&data[12..44]);
+    let withdrawer = read_pubkey(&data[44..76]);
+    let lockup_unix_timestamp = i64::from_le_bytes(data[76..84].try_into().unwrap());
+    let lockup_epoch = u64::from_le_bytes(data[84..92].try_into().unwrap());
+    let lockup_custodian = if is_zero_pubkey(&data[92..124]) {
+        None
+    } else {
+        Some(read_pubkey(&data[92..124]))
+    };
+
+    match variant {
+        StakeAccountVariant::Initialized => Ok(ParsedStakeAccount {
+            variant,
+            rent_exempt_reserve,
+            staker,
+            withdrawer,
+            lockup_unix_timestamp,
+            lockup_epoch,
+            lockup_custodian,
+            voter_pubkey: None,
+            delegated_stake: 0,
+            activation_epoch: None,
+            deactivation_epoch: None,
+            warmup_cooldown_rate: None,
+            credits_observed: None,
+            stake_flags: 0,
+        }),
+        StakeAccountVariant::Stake => {
+            let voter_pubkey = Some(read_pubkey(&data[124..156]));
+            let delegated_stake = u64::from_le_bytes(data[156..164].try_into().unwrap());
+            let activation_epoch = Some(u64::from_le_bytes(data[164..172].try_into().unwrap()));
+            let deactivation_epoch = Some(u64::from_le_bytes(data[172..180].try_into().unwrap()));
+            let rate = f64::from_le_bytes(data[180..188].try_into().unwrap());
+            if !rate.is_finite() || rate <= 0.0 || rate > 1.0 {
+                return Err(AdapterError::InvalidWarmupCooldownRate);
+            }
+            let credits_observed = Some(u64::from_le_bytes(data[188..196].try_into().unwrap()));
+            let stake_flags = data[196];
+
+            Ok(ParsedStakeAccount {
+                variant,
+                rent_exempt_reserve,
+                staker,
+                withdrawer,
+                lockup_unix_timestamp,
+                lockup_epoch,
+                lockup_custodian,
+                voter_pubkey,
+                delegated_stake,
+                activation_epoch,
+                deactivation_epoch,
+                warmup_cooldown_rate: Some(rate),
+                credits_observed,
+                stake_flags,
+            })
+        }
+    }
 }
 
 /// Parses a 165-byte SPL Token account (and inspects Token-2022 TLV extensions if present).
@@ -380,7 +530,7 @@ mod mint_tests {
     fn token2022_mint_header() -> Vec<u8> {
         let mut buf = valid_mint_bytes(None, 1_000_000, 6, None);
         buf.resize(165, 0);
-        buf.push(1); // AccountType::Mint = 1
+        buf.push(1);
         buf
     }
 
@@ -458,7 +608,6 @@ mod mint_tests {
 
     #[test]
     fn m08_and_m09_parse_valid_238_byte_token2022_mint_extensions() {
-        // 166-byte header + 36-byte PermanentDelegate + 36-byte MintCloseAuthority = 238 bytes
         let perm_del = [33u8; 32];
         let mut buf = token2022_mint_header();
         buf.extend_from_slice(&12u16.to_le_bytes());
@@ -466,7 +615,7 @@ mod mint_tests {
         buf.extend_from_slice(&perm_del);
         buf.extend_from_slice(&3u16.to_le_bytes());
         buf.extend_from_slice(&32u16.to_le_bytes());
-        buf.extend_from_slice(&[0u8; 32]); // zero pubkey = unset close authority
+        buf.extend_from_slice(&[0u8; 32]);
 
         assert_eq!(buf.len(), 238);
         let parsed = parse_spl_mint_account(&buf).unwrap();
@@ -477,7 +626,6 @@ mod mint_tests {
 
     #[test]
     fn m10_and_m11_reject_unknown_extensions_and_invalid_lengths() {
-        // M10: Unknown TLV extension type 999
         let mut unknown = token2022_mint_header();
         unknown.extend_from_slice(&999u16.to_le_bytes());
         unknown.extend_from_slice(&4u16.to_le_bytes());
@@ -488,7 +636,6 @@ mod mint_tests {
                 .has_unsupported_extensions
         );
 
-        // M11a: PermanentDelegate with length 31 (no partial extraction)
         let mut short_del = token2022_mint_header();
         short_del.extend_from_slice(&12u16.to_le_bytes());
         short_del.extend_from_slice(&31u16.to_le_bytes());
@@ -497,7 +644,6 @@ mod mint_tests {
         assert!(parsed_short.has_unsupported_extensions);
         assert_eq!(parsed_short.permanent_delegate, None);
 
-        // M11b: MintCloseAuthority with length 33
         let mut long_close = token2022_mint_header();
         long_close.extend_from_slice(&3u16.to_le_bytes());
         long_close.extend_from_slice(&33u16.to_le_bytes());
@@ -524,7 +670,6 @@ mod mint_tests {
 
     #[test]
     fn m13_m14_m15_m16_handle_tlv_truncation_account_type_and_trailing_bytes() {
-        // M13: Truncated 3-byte TLV header
         let mut trunc_hdr = token2022_mint_header();
         trunc_hdr.extend_from_slice(&[12, 0, 32]);
         assert!(
@@ -533,7 +678,6 @@ mod mint_tests {
                 .has_unsupported_extensions
         );
 
-        // M14: Declared TLV value length (32) exceeds remaining buffer (16)
         let mut trunc_val = token2022_mint_header();
         trunc_val.extend_from_slice(&12u16.to_le_bytes());
         trunc_val.extend_from_slice(&32u16.to_le_bytes());
@@ -544,7 +688,6 @@ mod mint_tests {
                 .has_unsupported_extensions
         );
 
-        // M15: Wrong AccountType (2 = TokenAccount instead of 1 = Mint) and short padding (100B)
         let mut wrong_type = token2022_mint_header();
         wrong_type[165] = 2;
         assert!(
@@ -561,19 +704,17 @@ mod mint_tests {
                 .has_unsupported_extensions
         );
 
-        // M16a: Valid zero-padded trailing bytes after ext_type == 0, ext_len == 0
         let mut valid_pad = token2022_mint_header();
         valid_pad.extend_from_slice(&12u16.to_le_bytes());
         valid_pad.extend_from_slice(&32u16.to_le_bytes());
         valid_pad.extend_from_slice(&[7u8; 32]);
-        valid_pad.extend_from_slice(&[0u8; 16]); // Uninitialized TLV terminator + zero pad
+        valid_pad.extend_from_slice(&[0u8; 16]);
         assert!(
             !parse_spl_mint_account(&valid_pad)
                 .unwrap()
                 .has_unsupported_extensions
         );
 
-        // M16b: Non-zero garbage after ext_type == 0 -> unsupported
         let mut dirty_pad = valid_pad.clone();
         *dirty_pad.last_mut().unwrap() = 0xFF;
         assert!(
@@ -602,6 +743,257 @@ mod mint_tests {
                     buf[165] = 1;
                 }
                 let _ = parse_spl_mint_account(&buf);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod stake_tests {
+    use super::*;
+
+    fn initialized_stake_bytes(
+        reserve: u64,
+        staker: [u8; 32],
+        withdrawer: [u8; 32],
+        lockup_ts: i64,
+        lockup_epoch: u64,
+        custodian: [u8; 32],
+    ) -> [u8; STAKE_ACCOUNT_LEN] {
+        let mut buf = [0u8; STAKE_ACCOUNT_LEN];
+        buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+        buf[4..12].copy_from_slice(&reserve.to_le_bytes());
+        buf[12..44].copy_from_slice(&staker);
+        buf[44..76].copy_from_slice(&withdrawer);
+        buf[76..84].copy_from_slice(&lockup_ts.to_le_bytes());
+        buf[84..92].copy_from_slice(&lockup_epoch.to_le_bytes());
+        buf[92..124].copy_from_slice(&custodian);
+        buf
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn delegated_stake_bytes(
+        reserve: u64,
+        staker: [u8; 32],
+        withdrawer: [u8; 32],
+        voter: [u8; 32],
+        stake_lamports: u64,
+        activation_epoch: u64,
+        deactivation_epoch: u64,
+        rate: f64,
+        credits: u64,
+        flags: u8,
+    ) -> [u8; STAKE_ACCOUNT_LEN] {
+        let mut buf = initialized_stake_bytes(reserve, staker, withdrawer, 0, 0, [0u8; 32]);
+        buf[0..4].copy_from_slice(&2u32.to_le_bytes());
+        buf[124..156].copy_from_slice(&voter);
+        buf[156..164].copy_from_slice(&stake_lamports.to_le_bytes());
+        buf[164..172].copy_from_slice(&activation_epoch.to_le_bytes());
+        buf[172..180].copy_from_slice(&deactivation_epoch.to_le_bytes());
+        buf[180..188].copy_from_slice(&rate.to_le_bytes());
+        buf[188..196].copy_from_slice(&credits.to_le_bytes());
+        buf[196] = flags;
+        buf
+    }
+
+    #[test]
+    fn s01_s02_s19_enforce_exact_200_byte_length() {
+        assert_eq!(
+            parse_stake_account(&[]),
+            Err(AdapterError::InvalidExactAccountLength {
+                expected: 200,
+                actual: 0
+            })
+        );
+        assert_eq!(
+            parse_stake_account(&[0u8; 199]),
+            Err(AdapterError::InvalidExactAccountLength {
+                expected: 200,
+                actual: 199
+            })
+        );
+        assert_eq!(
+            parse_stake_account(&[0u8; 201]),
+            Err(AdapterError::InvalidExactAccountLength {
+                expected: 200,
+                actual: 201
+            })
+        );
+    }
+
+    #[test]
+    fn s03_s04_s05_validate_stake_state_discriminants() {
+        let uninit = [0u8; STAKE_ACCOUNT_LEN];
+        assert_eq!(
+            parse_stake_account(&uninit),
+            Err(AdapterError::UninitializedAccount)
+        );
+
+        let mut rewards_pool = [0u8; STAKE_ACCOUNT_LEN];
+        rewards_pool[0..4].copy_from_slice(&3u32.to_le_bytes());
+        assert_eq!(
+            parse_stake_account(&rewards_pool),
+            Err(AdapterError::UnsupportedStakeState(3))
+        );
+
+        let mut invalid = [0u8; STAKE_ACCOUNT_LEN];
+        invalid[0..4].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(
+            parse_stake_account(&invalid),
+            Err(AdapterError::InvalidStakeStateTag(4))
+        );
+    }
+
+    #[test]
+    fn s06_s07_s18_parse_initialized_variant_and_ignore_tail_bytes() {
+        let staker = [11u8; 32];
+        let withdrawer = [22u8; 32];
+        let mut buf = initialized_stake_bytes(2_282_880, staker, withdrawer, 0, 0, [0u8; 32]);
+        // Populate non-zero bytes in 124..200 (including NaN at 180..188) to verify tail is ignored
+        buf[124..200].fill(0xFF);
+
+        let parsed = parse_stake_account(&buf).unwrap();
+        assert_eq!(parsed.variant, StakeAccountVariant::Initialized);
+        assert_eq!(parsed.rent_exempt_reserve, 2_282_880);
+        assert_eq!(parsed.staker, encode_base58(&staker));
+        assert_eq!(parsed.withdrawer, encode_base58(&withdrawer));
+        assert_eq!(parsed.lockup_custodian, None);
+        assert_eq!(parsed.voter_pubkey, None);
+        assert_eq!(parsed.delegated_stake, 0);
+        assert_eq!(parsed.activation_epoch, None);
+        assert_eq!(parsed.deactivation_epoch, None);
+        assert_eq!(parsed.warmup_cooldown_rate, None);
+        assert_eq!(parsed.credits_observed, None);
+        assert_eq!(parsed.stake_flags, 0);
+        assert_eq!(parsed.is_canonical_solana_rate(), None);
+    }
+
+    #[test]
+    fn s08_s09_s12_s14_s15_s16_parse_canonical_delegated_stake_offsets() {
+        let staker = [1u8; 32];
+        let withdrawer = [2u8; 32];
+        let voter = [3u8; 32];
+        let buf = delegated_stake_bytes(
+            2_282_880,
+            staker,
+            withdrawer,
+            voter,
+            500_000_000_000,
+            700,
+            u64::MAX,
+            0.25,
+            1_234_567_890,
+            0x01,
+        );
+
+        let parsed = parse_stake_account(&buf).unwrap();
+        assert_eq!(parsed.variant, StakeAccountVariant::Stake);
+        assert_eq!(parsed.voter_pubkey, Some(encode_base58(&voter)));
+        assert_eq!(parsed.delegated_stake, 500_000_000_000);
+        assert_eq!(parsed.activation_epoch, Some(700));
+        assert_eq!(parsed.deactivation_epoch, Some(u64::MAX));
+        assert!((parsed.warmup_cooldown_rate.unwrap() - 0.25).abs() <= f64::EPSILON);
+        assert_eq!(parsed.is_canonical_solana_rate(), Some(true));
+        assert_eq!(parsed.credits_observed, Some(1_234_567_890));
+        assert_eq!(parsed.stake_flags, 0x01);
+
+        // S09: Deactivating stake with post-SIMD-0075 0.09 rate
+        let deact = delegated_stake_bytes(
+            2_282_880,
+            staker,
+            withdrawer,
+            voter,
+            500_000_000_000,
+            700,
+            715,
+            0.09,
+            9_999,
+            0,
+        );
+        let parsed_deact = parse_stake_account(&deact).unwrap();
+        assert_eq!(parsed_deact.deactivation_epoch, Some(715));
+        assert!((parsed_deact.warmup_cooldown_rate.unwrap() - 0.09).abs() <= f64::EPSILON);
+        assert_eq!(parsed_deact.is_canonical_solana_rate(), Some(true));
+    }
+
+    #[test]
+    fn s10_and_s11_evaluate_lockup_and_custodian_override() {
+        let custodian = [99u8; 32];
+        let buf = initialized_stake_bytes(
+            2_282_880,
+            [1u8; 32],
+            [2u8; 32],
+            1_800_000_000,
+            900,
+            custodian,
+        );
+        let parsed = parse_stake_account(&buf).unwrap();
+        assert_eq!(parsed.lockup_custodian, Some(encode_base58(&custodian)));
+        assert!(parsed.is_locked_at(1_700_000_000, 800));
+        assert!(!parsed.can_withdraw_at(1_700_000_000, 800, true, false));
+        assert!(parsed.can_withdraw_at(1_700_000_000, 800, true, true));
+        assert!(!parsed.is_locked_at(1_800_000_000, 900));
+        assert!(parsed.can_withdraw_at(1_800_000_000, 900, true, false));
+
+        // S11: Negative unix_timestamp (pre-1970) parses cleanly as signed i64
+        let neg_buf = initialized_stake_bytes(2_282_880, [1u8; 32], [2u8; 32], -100, 0, [0u8; 32]);
+        let neg_parsed = parse_stake_account(&neg_buf).unwrap();
+        assert_eq!(neg_parsed.lockup_unix_timestamp, -100);
+        assert!(!neg_parsed.is_locked_at(0, 0));
+    }
+
+    #[test]
+    fn s17_rejects_non_finite_or_out_of_domain_warmup_cooldown_rates() {
+        for bad_rate in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -0.25, 1.5] {
+            let buf = delegated_stake_bytes(
+                2_282_880,
+                [1u8; 32],
+                [2u8; 32],
+                [3u8; 32],
+                100,
+                10,
+                u64::MAX,
+                bad_rate,
+                0,
+                0,
+            );
+            assert_eq!(
+                parse_stake_account(&buf),
+                Err(AdapterError::InvalidWarmupCooldownRate)
+            );
+        }
+    }
+
+    #[test]
+    fn s13_never_panics_across_lengths_discriminants_and_random_inputs() {
+        let mut seed: u64 = 0xD1B5_4A32_D192_ED03;
+        for len in 0..=250 {
+            let mut buf = vec![0u8; len];
+            for byte in &mut buf {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                *byte = (seed & 0xFF) as u8;
+            }
+            let _ = parse_stake_account(&buf);
+        }
+
+        // Sweep 200-byte inputs across all discriminants (0, 1, 2, 3, invalid)
+        for tag in [0u32, 1, 2, 3, 4, u32::MAX] {
+            for trial in 0..200 {
+                let mut buf = [0u8; STAKE_ACCOUNT_LEN];
+                buf[0..4].copy_from_slice(&tag.to_le_bytes());
+                for byte in &mut buf[4..] {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    *byte = if trial == 0 {
+                        0xFF
+                    } else {
+                        (seed & 0xFF) as u8
+                    };
+                }
+                let _ = parse_stake_account(&buf);
             }
         }
     }
