@@ -3,7 +3,9 @@ use crate::core::principal::PrincipalRegistry;
 use crate::core::state::SystemState;
 use crate::engine::evaluator::{evaluate_policy, EvalOutcome, FailureScenario};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Action {
     TransferViaOwner,
     TransferViaDelegate,

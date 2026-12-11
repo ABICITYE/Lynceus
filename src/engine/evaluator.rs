@@ -6,7 +6,9 @@ use crate::core::principal::{ExposureStatus, PrincipalId, PrincipalRegistry};
 
 pub const DEFAULT_MAX_POLICY_DEPTH: usize = 32;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EvalOutcome {
     /// Adversary can satisfy the policy under the stipulated scenario.
     True,
@@ -16,7 +18,7 @@ pub enum EvalOutcome {
     Unknown,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FailureScenario {
     pub failed_domains: BTreeSet<FailureDomain>,
     pub initially_controlled: BTreeSet<PrincipalId>,

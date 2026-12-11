@@ -3,7 +3,9 @@ use std::fmt;
 
 use crate::core::principal::PrincipalId;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Policy {
     Signer(PrincipalId),
     All(Vec<Policy>),

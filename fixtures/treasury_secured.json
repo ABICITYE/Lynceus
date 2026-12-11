@@ -1,0 +1,46 @@
+{
+  "metadata": {
+    "name": "treasury_secured",
+    "description": "PQ owner + PQ-gated recovery + classical delegate revoked",
+    "cluster": "reference-fixture",
+    "slot": null,
+    "asset_symbol": "USDC",
+    "asset_decimals": 6
+  },
+  "principals": [
+    { "id": "pq_owner", "failure_domains": ["LatticePq"], "exposure_status": "Exposed" },
+    { "id": "pq_recovery", "failure_domains": ["LatticePq"], "exposure_status": "Exposed" },
+    { "id": "ed_rec_1", "failure_domains": ["Ed25519"], "exposure_status": "Exposed" },
+    { "id": "attacker", "failure_domains": [], "exposure_status": "Compromised" }
+  ],
+  "initial_state": {
+    "balance": 1000000000000,
+    "owner_policy": { "Signer": "pq_owner" },
+    "delegate_policy": null,
+    "delegate_allowance": 0,
+    "initial_delegate_allowance": 0,
+    "delegate_spent": 0,
+    "recovery_policy": {
+      "All": [
+        { "Signer": "ed_rec_1" },
+        { "Signer": "pq_recovery" }
+      ]
+    },
+    "upgrade_policy": null,
+    "upgrade_bypasses_custody": false,
+    "has_unresolved_controller": false,
+    "cumulative_loss": 0,
+    "owner_replaced": false,
+    "privilege_escalated": false
+  },
+  "actions": [
+    "TransferViaOwner",
+    "TransferViaDelegate",
+    { "RecoveryReplaceOwner": { "new_owner_policy": { "Signer": "attacker" } } },
+    "UpgradeBypassCustody"
+  ],
+  "scenario": {
+    "failed_domains": ["Ed25519"],
+    "initially_controlled": []
+  }
+}

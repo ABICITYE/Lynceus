@@ -1,10 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
+
 use crate::core::primitive::FailureDomain;
 
 pub type PrincipalId = String;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExposureStatus {
     /// Public key or signing capability is observable/reachable under the failure model.
     Exposed,
@@ -16,7 +18,7 @@ pub enum ExposureStatus {
     Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Principal {
     pub id: PrincipalId,
     pub failure_domains: BTreeSet<FailureDomain>,
@@ -37,7 +39,7 @@ impl Principal {
     }
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrincipalRegistry {
     principals: BTreeMap<PrincipalId, Principal>,
 }
@@ -53,5 +55,9 @@ impl PrincipalRegistry {
 
     pub fn get(&self, id: &str) -> Option<&Principal> {
         self.principals.get(id)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&PrincipalId, &Principal)> {
+        self.principals.iter()
     }
 }

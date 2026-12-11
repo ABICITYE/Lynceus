@@ -1,6 +1,8 @@
 use crate::core::policy::{Policy, PolicyError};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum InvariantId {
     /// No unauthorized transfer of protected assets.
     Inv01UnauthorizedTransfer,
@@ -12,7 +14,7 @@ pub enum InvariantId {
     Inv04DelegateAllowanceBound,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct SystemState {
     pub balance: u64,
     pub owner_policy: Policy,
