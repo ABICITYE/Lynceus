@@ -1,6 +1,7 @@
 pub mod adapter;
 pub mod pq_custody;
 pub mod resolver;
+pub mod rpc;
 
 const BASE58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
