@@ -1,0 +1,8 @@
+[package]
+name = "lynceus"
+version = "0.1.0"
+edition = "2021"
+description = "Cryptographic failure propagation and authorization resilience engine for Solana"
+license = "Apache-2.0"
+
+[dependencies]
