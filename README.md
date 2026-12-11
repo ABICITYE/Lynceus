@@ -22,22 +22,16 @@ Under a common-cause failure of exposed `Ed25519` keys, the delegate can drain `
 
 ## Core Capabilities
 
-- **Real NIST FIPS 204 (`ML-DSA-44`) Post-Quantum Integration:** Generates, serializes, and verifies genuine **1,312-byte** `ML-DSA-44` verifying keys and **2,420-byte** lattice signatures (`src/pq/mod.rs`), modeling a **2,641-byte** Solana PQ custody PDA (`src/solana/pq_custody.rs`) with replay-protected authorization payloads and explicit cryptographic provenance tracking (`VerifiedFips204MlDsa44` vs. `TopologyModelOnly`).
-- **Common-Cause Failure Domains:** Models shared cryptographic assumptions (`Ed25519`, `Secp256k1`, `Bls12381`, `LatticePq`, `HashBasedPq`, and custom domains) so a 2-of-3 `Ed25519` multisig collapses together under an `Ed25519` failure scenario rather than being treated as independent keys.
-- **Kleene Three-Valued Policy Evaluation (`True` / `False` / `Unknown`):** Evaluates `Signer`, `All`, `Any`, and `Threshold(k, distinct)` policies while preserving uncertainty—unresolved PDAs or unknown controllers never silently evaluate to safe.
-- **Guarded State-Space Exploration & Non-Overlapping Accounting:** Tracks mutable balances, allowances, owner replacements, and privilege escalations across transitions, computing exact maximum loss `max { L(S) }` in integer base units without double-counting overlapping paths.
-- **Native Solana Binary Account Parsers:** Decodes raw on-chain account layouts directly into Lynceus's canonical model:
-  - **165-byte SPL Token accounts** (owner, balance, delegate, delegated allowance, frozen state, close authority)
-  - **Token-2022 TLV extensions** (`PermanentDelegate` full-balance authority and unsupported extension detection)
-  - **355-byte SPL Multisig accounts** (`m-of-n` threshold and distinct member signers)
-  - **45-byte BPF Upgradeable Loader `ProgramData` headers** (deployed slot and mutable upgrade authority)
-- **Live `LiteSVM` Runtime Verification:** Derives formal model predictions from raw account bytes *before* execution, then verifies exact agreement against actual SPL Token `Transfer` and `Revoke` transactions in an in-process Solana VM.
+- **Real NIST FIPS 204 (`ML-DSA-44`) Integration:** Generates, serializes, and verifies genuine **1,312-byte** `ML-DSA-44` verifying keys and **2,420-byte** lattice signatures (`src/pq/mod.rs`), modeling a **2,641-byte** Solana PQ custody PDA (`src/solana/pq_custody.rs`) with replay-protected authorization payloads and explicit cryptographic provenance (`VerifiedFips204MlDsa44` vs. `TopologyModelOnly`).
+- **Common-Cause Failure Domains:** Models shared cryptographic assumptions (`Ed25519`, `Secp256k1`, `Bls12381`, `LatticePq`, `HashBasedPq`, and custom domains) so a 2-of-3 `Ed25519` multisig collapses together under an `Ed25519` failure scenario.
+- **Kleene Three-Valued Evaluation (`True` / `False` / `Unknown`):** Evaluates `Signer`, `All`, `Any`, and `Threshold(k, distinct)` policies while preserving uncertainty—unresolved PDAs or unknown controllers never silently default to safe.
+- **Guarded BFS & Non-Overlapping Accounting:** Tracks mutable balances, allowances, owner replacements, and privilege escalations across transitions, computing exact maximum loss `max { L(S) }` in integer base units without double-counting overlapping paths.
+- **Native Solana Binary Account Parsers:** Decodes raw on-chain layouts for 165-byte SPL Token accounts, Token-2022 TLV extensions (`PermanentDelegate`, `TransferHook`), 355-byte SPL Multisigs, and 45-byte BPF Upgradeable Loader `ProgramData` headers.
+- **Live `LiteSVM` Runtime Verification:** Derives formal model predictions from raw account bytes *before* execution, then verifies exact agreement against real SPL Token `Transfer` and `Revoke` transactions in an in-process Solana VM.
 
 ---
 
 ## Decision Semantics
-
-Lynceus enforces strict three-valued verdicts so incomplete models or search cutoffs are never misrepresented as proof of safety:
 
 | Verdict | Meaning | Exposure Guarantee |
 |---|---|---|
@@ -47,29 +41,7 @@ Lynceus enforces strict three-valued verdicts so incomplete models or search cut
 
 ---
 
-## Architecture
-
-    Solana account bytes / PQ custody PDA / JSON fixture
-                             |
-                             v
-            Solana & FIPS 204 authority adapter
-         (SPL Token, Token-2022, Multisig, ProgramData,
-               ML-DSA-44 1,312B keys / 2,420B sigs)
-                             |
-                             v
-               Validated canonical system model
-                             |
-                             v
-            Three-valued failure-domain & policy
-             evaluator (True / False / Unknown)
-                             |
-                             v
-            Guarded BFS state-space exploration
-                             |
-                             v
-         Verdict + witness trace + exposure bounds
-
-### Repository Structure
+## Repository Structure
 
     lynceus/
       Cargo.toml                 # Rust crate (serde, serde_json, fips204; dev: litesvm)
@@ -78,28 +50,12 @@ Lynceus enforces strict three-valued verdicts so incomplete models or search cut
       src/
         lib.rs                   # Library root
         main.rs                  # Standalone CLI (pq-demo, demo, analyze, compare)
-        core/
-          primitive.rs           # Cryptographic failure domain definitions
-          principal.rs           # Principal registry and exposure status
-          policy.rs              # Validated Boolean and threshold policy AST
-          state.rs               # SystemState and security invariants (INV-01..INV-04)
-        engine/
-          evaluator.rs           # Kleene three-valued policy evaluator
-          transition.rs          # Guarded state transitions and checked accounting
-          exploration.rs         # Bounded BFS reachability and cycle deduplication
-        pq/
-          mod.rs                 # NIST FIPS 204 ML-DSA-44 keygen, signing, verification & SHA-256
-        solana/
-          mod.rs                 # Base58 encoder and Solana module exports
-          adapter.rs             # SPL Token, Token-2022, Multisig, and ProgramData parsers
-          pq_custody.rs          # 2,641-byte PQ Custody Vault PDA & hybrid recovery enforcement
-          resolver.rs            # Snapshot-to-model resolution and JSON fixture schema
-        evidence/
-          mod.rs                 # Verdict formatting, witness traces, and before/after diffs
-      fixtures/
-        treasury_before.json            # Stage 1: 1,000,000 USDC exposed via recovery + delegate
-        treasury_after_recovery_pq.json # Stage 2: 10,000 USDC exposed via remaining delegate
-        treasury_secured.json           # Stage 3: 0 USDC exposed after delegate revocation
+        core/                    # Failure domains, principals, validated policy AST, SystemState & invariants
+        engine/                  # Kleene 3-valued policy evaluator, guarded transitions, bounded BFS
+        pq/mod.rs                # NIST FIPS 204 ML-DSA-44 keygen, signing, verification & SHA-256
+        solana/                  # Base58, SPL/Token-2022/Multisig/ProgramData parsers, 2,641B PQ custody PDA
+        evidence/mod.rs          # Verdict formatting, witness traces, and before/after diffs
+      fixtures/                  # 3-stage treasury migration fixtures (1,000,000 -> 10,000 -> 0 USDC)
       tests/
         acceptance_suite.rs      # Deterministic T01-T15 formal acceptance test suite
         litesvm_validation.rs    # Prediction vs. live LiteSVM SPL Token execution
@@ -109,32 +65,23 @@ Lynceus enforces strict three-valued verdicts so incomplete models or search cut
 
 ## Quickstart
 
-### Prerequisites
-- Rust toolchain (`rustc` / `cargo`, 2021 edition)
-
-### 1. Run the Real NIST FIPS 204 (`ML-DSA-44`) Custody Demo
-
+    # 1. Real NIST FIPS 204 (ML-DSA-44) custody demo (1,312B keys, 2,420B sigs, 2,641B PDA)
     cargo run -- pq-demo
 
-This generates real 1,312-byte `ML-DSA-44` keys, serializes a 2,641-byte PQ vault PDA alongside a 165-byte SPL Token account (`1,000,000 USDC`), verifies that a 1-bit tampered 2,420-byte lattice signature is rejected (`InvalidPostQuantumSignature`), and proves progressive exposure reduction (`1,000,000 USDC` -> `10,000 USDC` -> `0 USDC`).
-
-### 2. Run the 3-Stage JSON Fixture Migration Demo & Diff
-
+    # 2. 3-stage treasury migration demo & exposure diff (1,000,000 -> 10,000 -> 0 USDC)
     cargo run -- demo
     cargo run -- compare fixtures/treasury_before.json fixtures/treasury_secured.json
 
-### 3. Analyze Any Fixture (Human-Readable or JSON Evidence)
-
+    # 3. Single-fixture analysis (human-readable or JSON)
     cargo run -- analyze fixtures/treasury_before.json
     cargo run -- analyze fixtures/treasury_before.json --json
 
-### 4. Run All 19 Unit, Acceptance (T01-T15), FIPS 204 & LiteSVM Tests
-
+    # 4. Run all 19 unit, T01-T15 acceptance, FIPS 204 & LiteSVM validation tests
     cargo test
 
 ---
 
-## Acceptance Test Matrix (T01-T15 & Runtime E2E)
+## Verification Matrix (T01-T15 & Runtime E2E)
 
 | Test ID / Suite | Scenario | Expected Verdict & Exposure |
 |---|---|---|
