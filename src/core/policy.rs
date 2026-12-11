@@ -3,7 +3,7 @@ use std::fmt;
 
 use crate::core::principal::PrincipalId;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Policy {
     Signer(PrincipalId),
     All(Vec<Policy>),
