@@ -1,9 +1,30 @@
+use sha2::{Digest, Sha256};
+
 pub mod adapter;
 pub mod dispatch;
 pub mod live_scan;
 pub mod pq_custody;
 pub mod resolver;
 pub mod rpc;
+
+/// Derives a canonical Solana Program Derived Address (PDA) and bump seed,
+/// matching `Pubkey::find_program_address`.
+pub fn find_program_address(seeds: &[&[u8]], program_id: &[u8; 32]) -> Option<([u8; 32], u8)> {
+    for bump in (0u8..=255).rev() {
+        let mut hasher = Sha256::new();
+        for seed in seeds {
+            hasher.update(seed);
+        }
+        hasher.update([bump]);
+        hasher.update(program_id);
+        hasher.update(b"ProgramDerivedAddress");
+        let candidate: [u8; 32] = hasher.finalize().into();
+        if !is_ed25519_on_curve(&candidate) {
+            return Some((candidate, bump));
+        }
+    }
+    None
+}
 
 const BASE58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 

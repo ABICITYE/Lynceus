@@ -20,7 +20,7 @@ use crate::solana::dispatch::{
     DispatchedAccount,
 };
 use crate::solana::pq_custody::RecoveryPolicyMode;
-use crate::solana::rpc::{AccountFetcher, FetchedAccount, RpcError};
+use crate::solana::rpc::{AccountFetcher, CachingAccountFetcher, FetchedAccount, RpcError};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanOptions {
@@ -236,6 +236,68 @@ impl ScanAccumulator {
                 });
                 (policy, None)
             }
+            ClassifiedAuthority::SquadsV4Multisig {
+                address,
+                multisig_pda,
+                threshold,
+                time_lock_seconds,
+                voting_signers,
+                config_authority,
+                ..
+            } => {
+                let mut member_policies = Vec::with_capacity(voting_signers.len());
+                let mut domains = BTreeSet::new();
+                for (idx, s) in voting_signers.iter().enumerate() {
+                    let sub_role = format!("{role}.member[{}]", idx + 1);
+                    let (sub_pol, _) = self.register_classified(&sub_role, s);
+                    collect_domains_from_classified(s, &mut domains);
+                    member_policies.push(sub_pol);
+                }
+                let mut policy = if voting_signers
+                    .iter()
+                    .all(|s| matches!(s, ClassifiedAuthority::ClassicalEd25519 { .. }))
+                {
+                    let ids: Vec<String> = voting_signers
+                        .iter()
+                        .filter_map(|s| match s {
+                            ClassifiedAuthority::ClassicalEd25519 { address, .. } => {
+                                Some(address.clone())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    Policy::Threshold {
+                        required: *threshold,
+                        signers: ids,
+                    }
+                } else {
+                    self.has_unresolved = true;
+                    Policy::All(member_policies)
+                };
+
+                let mut detail_parts = vec![format!(
+                    "multisig_pda={multisig_pda}, time_lock={time_lock_seconds}s"
+                )];
+                if let Some(ca) = config_authority {
+                    let (ca_pol, _) =
+                        self.register_classified(&format!("{role}.config_authority"), ca);
+                    collect_domains_from_classified(ca, &mut domains);
+                    detail_parts.push("WARNING: non-zero config_authority can unilaterally alter threshold/members".into());
+                    policy = Policy::Any(vec![policy, ca_pol]);
+                }
+
+                self.control_paths.push(ResolvedControlPath {
+                    role: role.to_string(),
+                    address: address.clone(),
+                    classification: format!(
+                        "SquadsV4Multisig({threshold}-of-{})",
+                        voting_signers.len()
+                    ),
+                    cryptographic_domains: domains.into_iter().collect(),
+                    detail: Some(detail_parts.join("; ")),
+                });
+                (policy, None)
+            }
             ClassifiedAuthority::PqCustodyVault { address, vault, .. } => {
                 let owner_fp = vault.owner_ml_dsa_44.fingerprint_hex();
                 let owner_id = format!("mldsa44_owner:{}", &owner_fp[..12]);
@@ -315,7 +377,11 @@ fn collect_domains_from_classified(c: &ClassifiedAuthority, out: &mut BTreeSet<S
         ClassifiedAuthority::PqCustodyVault { .. } => {
             out.insert("LatticePq(ML-DSA-44)".into());
         }
-        ClassifiedAuthority::SplMultisig { signers, .. } => {
+        ClassifiedAuthority::SplMultisig { signers, .. }
+        | ClassifiedAuthority::SquadsV4Multisig {
+            voting_signers: signers,
+            ..
+        } => {
             for s in signers {
                 collect_domains_from_classified(s, out);
             }
@@ -361,9 +427,11 @@ fn build_consistency(fetched: &[FetchedAccountSummary]) -> SnapshotConsistency {
 pub fn scan_solana_account<F: AccountFetcher>(
     target_pubkey: &str,
     cluster_label: &str,
-    fetcher: &F,
+    raw_fetcher: &F,
     options: &ScanOptions,
 ) -> Result<LiveScanReport, RpcError> {
+    let cached_fetcher = CachingAccountFetcher::new(raw_fetcher);
+    let fetcher = &cached_fetcher;
     let target_acc = fetcher.fetch_account(target_pubkey)?;
     let mut acc = ScanAccumulator::new();
     acc.record_account("target", &target_acc);
@@ -577,6 +645,22 @@ fn scan_spl_token_target<F: AccountFetcher>(
     if token.has_unsupported_extensions {
         acc.has_unresolved = true;
     }
+
+    // Prefetch linked owner, mint, delegate, close_authority, and optional Squads multisig atomically
+    let mut batch_keys: Vec<&str> = vec![token.owner.as_str(), token.mint.as_str()];
+    if let Some(del) = &token.delegate {
+        batch_keys.push(del.as_str());
+    }
+    if let Some(ca) = &token.close_authority {
+        batch_keys.push(ca.as_str());
+    }
+    if let Some(pd) = &token.permanent_delegate {
+        batch_keys.push(pd.as_str());
+    }
+    if let Some(sqds) = &options.dispatch.squads_multisig {
+        batch_keys.push(sqds.as_str());
+    }
+    fetcher.prefetch(&batch_keys)?;
 
     // 1. Resolve token owner
     let (owner_policy, rec_policy) =
@@ -1312,6 +1396,7 @@ mod live_scan_tests {
         let opts = ScanOptions {
             dispatch: DispatchConfig {
                 pq_custody_program_id: Some(pq_prog),
+                squads_multisig: None,
             },
             ..ScanOptions::default()
         };
@@ -1407,6 +1492,7 @@ mod live_scan_tests {
         let opts = ScanOptions {
             dispatch: DispatchConfig {
                 pq_custody_program_id: Some(pq_prog),
+                squads_multisig: None,
             },
             ..ScanOptions::default()
         };
@@ -1509,6 +1595,7 @@ mod live_scan_tests {
         let opts = ScanOptions {
             dispatch: DispatchConfig {
                 pq_custody_program_id: Some(pq_prog),
+                squads_multisig: None,
             },
             ..ScanOptions::default()
         };
@@ -1667,5 +1754,201 @@ mod live_scan_tests {
         assert_eq!(report.asset_decimals, 6);
         assert!(!report.fetched_accounts.is_empty());
         assert!(report.fetched_accounts[0].slot > 0);
+    }
+}
+
+#[cfg(test)]
+mod squads_and_batch_tests {
+    use super::*;
+    use crate::evidence::Verdict;
+    use crate::solana::adapter::{
+        parse_squads_v4_multisig, SQUADS_V4_MULTISIG_DISCRIMINATOR, SQUADS_V4_PERM_EXECUTE,
+        SQUADS_V4_PERM_INITIATE, SQUADS_V4_PERM_VOTE, SQUADS_V4_PROGRAM_ID,
+    };
+    use crate::solana::find_program_address;
+    use crate::solana::rpc::{
+        parse_get_multiple_accounts_response, InMemoryAccountFetcher, SPL_TOKEN_PROGRAM_ID,
+    };
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use base64::Engine;
+    use solana_address::Address;
+    use solana_keypair::Keypair;
+    use solana_signer::Signer;
+
+    fn build_squads_v4_bytes(
+        threshold: u16,
+        time_lock: u32,
+        config_authority: Option<[u8; 32]>,
+        members: &[([u8; 32], u8)],
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&SQUADS_V4_MULTISIG_DISCRIMINATOR);
+        buf.extend_from_slice(&[11u8; 32]); // create_key
+        buf.extend_from_slice(&config_authority.unwrap_or([0u8; 32]));
+        buf.extend_from_slice(&threshold.to_le_bytes());
+        buf.extend_from_slice(&time_lock.to_le_bytes());
+        buf.extend_from_slice(&42u64.to_le_bytes()); // transaction_index
+        buf.extend_from_slice(&40u64.to_le_bytes()); // stale_transaction_index
+        buf.push(0); // rent_collector = None
+        buf.push(254); // bump
+        buf.extend_from_slice(&(members.len() as u32).to_le_bytes());
+        for (pk, mask) in members {
+            buf.extend_from_slice(pk);
+            buf.push(*mask);
+        }
+        buf
+    }
+
+    #[test]
+    fn q01_find_program_address_matches_solana_address_across_200_seeds() {
+        let sqds_id = crate::solana::decode_base58_pubkey(SQUADS_V4_PROGRAM_ID).unwrap();
+        let sqds_addr = Address::new_from_array(sqds_id);
+        for i in 0..200u32 {
+            let ms = [i as u8; 32];
+            let (expected_pda, expected_bump) =
+                Address::find_program_address(&[b"multisig", &ms, b"vault", &[0]], &sqds_addr);
+            let (actual_pda, actual_bump) =
+                find_program_address(&[b"multisig", &ms, b"vault", &[0]], &sqds_id).unwrap();
+            assert_eq!(actual_pda, expected_pda.to_bytes());
+            assert_eq!(actual_bump, expected_bump);
+        }
+    }
+
+    #[test]
+    fn q02_parse_get_multiple_accounts_response_decodes_batch_at_single_slot() {
+        let b64_a = BASE64_STANDARD.encode([1u8, 2, 3, 4]);
+        let raw = format!(
+            r#"{{
+                "jsonrpc": "2.0",
+                "id": 9,
+                "result": {{
+                    "context": {{ "slot": 888999 }},
+                    "value": [
+                        {{
+                            "lamports": 5000,
+                            "owner": "{SPL_TOKEN_PROGRAM_ID}",
+                            "executable": false,
+                            "rentEpoch": 0,
+                            "data": ["{b64_a}", "base64"]
+                        }},
+                        null
+                    ]
+                }}
+            }}"#
+        );
+        let res = parse_get_multiple_accounts_response(&["PkA", "PkB"], 9, &raw).unwrap();
+        assert_eq!(res.len(), 2);
+        assert!(res[0].exists);
+        assert_eq!(res[0].slot, 888_999);
+        assert_eq!(res[0].data, vec![1, 2, 3, 4]);
+        assert!(!res[1].exists);
+        assert_eq!(res[1].slot, 888_999);
+    }
+
+    #[test]
+    fn q03_and_q04_squads_v4_parser_filters_non_voting_members_and_flags_config_authority() {
+        let m1 = Keypair::new().pubkey().to_bytes();
+        let m2 = Keypair::new().pubkey().to_bytes();
+        let m3_executor_only = Keypair::new().pubkey().to_bytes();
+        let cfg_auth = Keypair::new().pubkey().to_bytes();
+
+        let full_perm = SQUADS_V4_PERM_INITIATE | SQUADS_V4_PERM_VOTE | SQUADS_V4_PERM_EXECUTE;
+        let bytes = build_squads_v4_bytes(
+            2,
+            3600,
+            Some(cfg_auth),
+            &[
+                (m1, full_perm),
+                (m2, full_perm),
+                (m3_executor_only, SQUADS_V4_PERM_EXECUTE),
+            ],
+        );
+
+        let parsed = parse_squads_v4_multisig(&bytes).unwrap();
+        assert_eq!(parsed.threshold, 2);
+        assert_eq!(parsed.time_lock_seconds, 3600);
+        assert_eq!(parsed.members.len(), 3);
+        assert_eq!(parsed.voting_signers.len(), 2);
+        assert!(parsed.config_authority.is_some());
+    }
+
+    #[test]
+    fn q05_scan_spl_token_owned_by_cryptographically_verified_squads_v4_vault_pda() {
+        let mut store = InMemoryAccountFetcher::new(7777);
+        let sqds_prog = crate::solana::decode_base58_pubkey(SQUADS_V4_PROGRAM_ID).unwrap();
+        let ms_pda = Keypair::new().pubkey().to_bytes();
+        let (vault_pda, _) =
+            find_program_address(&[b"multisig", &ms_pda, b"vault", &[0]], &sqds_prog).unwrap();
+
+        let m1 = Keypair::new().pubkey().to_bytes();
+        let m2 = Keypair::new().pubkey().to_bytes();
+        let m3 = Keypair::new().pubkey().to_bytes();
+        let full_perm = SQUADS_V4_PERM_INITIATE | SQUADS_V4_PERM_VOTE | SQUADS_V4_PERM_EXECUTE;
+        let ms_bytes = build_squads_v4_bytes(
+            2,
+            0,
+            None,
+            &[(m1, full_perm), (m2, full_perm), (m3, full_perm)],
+        );
+
+        let mint = Keypair::new().pubkey().to_bytes();
+        let mut mint_buf = vec![0u8; 82];
+        mint_buf[36..44].copy_from_slice(&1_000_000_000u64.to_le_bytes());
+        mint_buf[44] = 6;
+        mint_buf[45] = 1;
+
+        let token_addr = Keypair::new().pubkey().to_string();
+        let mut tok_buf = vec![0u8; 165];
+        tok_buf[0..32].copy_from_slice(&mint);
+        tok_buf[32..64].copy_from_slice(&vault_pda);
+        tok_buf[64..72].copy_from_slice(&250_000_000u64.to_le_bytes());
+        tok_buf[108] = 1;
+
+        store.insert(FetchedAccount {
+            pubkey: crate::solana::encode_base58(&ms_pda),
+            slot: 7777,
+            exists: true,
+            lamports: 5_000_000,
+            owner: SQUADS_V4_PROGRAM_ID.into(),
+            executable: false,
+            data: ms_bytes,
+            rent_epoch: Some(0),
+        });
+        store.insert(FetchedAccount {
+            pubkey: crate::solana::encode_base58(&mint),
+            slot: 7777,
+            exists: true,
+            lamports: 1_461_600,
+            owner: SPL_TOKEN_PROGRAM_ID.into(),
+            executable: false,
+            data: mint_buf,
+            rent_epoch: Some(0),
+        });
+        store.insert(FetchedAccount {
+            pubkey: token_addr.clone(),
+            slot: 7777,
+            exists: true,
+            lamports: 2_039_280,
+            owner: SPL_TOKEN_PROGRAM_ID.into(),
+            executable: false,
+            data: tok_buf,
+            rent_epoch: Some(0),
+        });
+
+        let opts = ScanOptions {
+            dispatch: DispatchConfig {
+                pq_custody_program_id: None,
+                squads_multisig: Some(crate::solana::encode_base58(&ms_pda)),
+            },
+            ..ScanOptions::default()
+        };
+
+        let report = scan_solana_account(&token_addr, "test-cluster", &store, &opts).unwrap();
+        assert_eq!(report.analysis.verdict, Verdict::Vulnerable);
+        assert_eq!(report.analysis.exposure.exact_maximum, Some(250_000_000));
+        assert!(report
+            .control_paths
+            .iter()
+            .any(|p| p.classification == "SquadsV4Multisig(2-of-3)"));
     }
 }

@@ -3,17 +3,20 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::solana::adapter::{
-    parse_spl_mint_account, parse_spl_multisig, parse_spl_token_account, parse_stake_account,
-    parse_upgradeable_program_data, ParsedMintAccount, ParsedMultisig, ParsedProgramData,
-    ParsedStakeAccount, ParsedTokenAccount, PROGRAM_DATA_HEADER_LEN, SPL_MINT_ACCOUNT_LEN,
-    SPL_MULTISIG_ACCOUNT_LEN, SPL_TOKEN_ACCOUNT_LEN, STAKE_ACCOUNT_LEN,
+    parse_spl_mint_account, parse_spl_multisig, parse_spl_token_account, parse_squads_v4_multisig,
+    parse_stake_account, parse_upgradeable_program_data, ParsedMintAccount, ParsedMultisig,
+    ParsedProgramData, ParsedSquadsV4Multisig, ParsedStakeAccount, ParsedTokenAccount,
+    PROGRAM_DATA_HEADER_LEN, SPL_MINT_ACCOUNT_LEN, SPL_MULTISIG_ACCOUNT_LEN, SPL_TOKEN_ACCOUNT_LEN,
+    SQUADS_V4_PROGRAM_ID, STAKE_ACCOUNT_LEN,
 };
 use crate::solana::pq_custody::{PqCustodyVaultAccount, PQ_VAULT_ACCOUNT_LEN, PQ_VAULT_MAGIC};
 use crate::solana::rpc::{
     AccountFetcher, FetchedAccount, RpcError, BPF_LOADER_UPGRADEABLE_ID, SPL_TOKEN_PROGRAM_ID,
     STAKE_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID,
 };
-use crate::solana::{decode_base58_pubkey, encode_base58, is_ed25519_on_curve};
+use crate::solana::{
+    decode_base58_pubkey, encode_base58, find_program_address, is_ed25519_on_curve,
+};
 
 pub const BPF_UPGRADEABLE_PROGRAM_ACCOUNT_LEN: usize = 36;
 pub const MAX_AUTHORITY_HOP_DEPTH: usize = 4;
@@ -24,6 +27,9 @@ pub struct DispatchConfig {
     /// Expected owning program ID for serialized `LYNC_PQ1` post-quantum custody vaults.
     /// If `None` or mismatched, `LYNC_PQ1`-shaped accounts are rejected / treated as `UnresolvedPda`.
     pub pq_custody_program_id: Option<String>,
+    /// Optional Squads v4 Multisig PDA address used to cryptographically verify off-curve
+    /// Squads vault PDAs (`["multisig", multisig_pda, "vault", idx]`).
+    pub squads_multisig: Option<String>,
 }
 
 /// Returns true for built-in Solana native programs and sysvars that are not user wallets.
@@ -81,6 +87,7 @@ pub enum DispatchedAccount {
         program_id: String,
         parsed: ParsedMultisig,
     },
+    SquadsV4MultisigAccount(ParsedSquadsV4Multisig),
     StakeAccount {
         lamports: u64,
         parsed: ParsedStakeAccount,
@@ -166,6 +173,12 @@ pub fn dispatch_fetched_account(
             }
         }
         BPF_LOADER_UPGRADEABLE_ID => dispatch_bpf_upgradeable_account(&account.data),
+        SQUADS_V4_PROGRAM_ID => match parse_squads_v4_multisig(&account.data) {
+            Ok(parsed) => DispatchedAccount::SquadsV4MultisigAccount(parsed),
+            Err(err) => DispatchedAccount::UnsupportedOrAmbiguous {
+                reason: format!("invalid Squads v4 Multisig layout: {err}"),
+            },
+        },
         owner_prog => {
             if let Some(expected_pq) = &config.pq_custody_program_id {
                 if owner_prog == expected_pq
@@ -332,6 +345,16 @@ pub enum ClassifiedAuthority {
         required: usize,
         signers: Vec<ClassifiedAuthority>,
     },
+    /// Verified Squads v4 Multisig PDA (either direct or via cryptographically derived vault PDA).
+    SquadsV4Multisig {
+        address: String,
+        multisig_pda: String,
+        slot: u64,
+        threshold: usize,
+        time_lock_seconds: u32,
+        voting_signers: Vec<ClassifiedAuthority>,
+        config_authority: Option<Box<ClassifiedAuthority>>,
+    },
     /// Verified NIST FIPS 204 ML-DSA-44 custody vault owned by the trusted PQ custody program.
     PqCustodyVault {
         address: String,
@@ -344,6 +367,24 @@ pub enum ClassifiedAuthority {
         slot: Option<u64>,
         reason: String,
     },
+}
+
+fn match_squads_vault_pda(address: &str, config: &DispatchConfig) -> Option<String> {
+    let ms_addr = config.squads_multisig.as_deref()?;
+    let target_bytes = decode_base58_pubkey(address)?;
+    let ms_bytes = decode_base58_pubkey(ms_addr)?;
+    let sqds_prog = decode_base58_pubkey(SQUADS_V4_PROGRAM_ID)?;
+    for vault_idx in 0u8..=15 {
+        if let Some((derived, _)) = find_program_address(
+            &[b"multisig", &ms_bytes, b"vault", &[vault_idx]],
+            &sqds_prog,
+        ) {
+            if derived == target_bytes {
+                return Some(ms_addr.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Classifies an authority pubkey with bounded recursion and cycle detection.
@@ -382,16 +423,69 @@ pub fn classify_authority_address<F: AccountFetcher>(
             slot,
             exists: true,
         },
-        DispatchedAccount::UnallocatedOffCurve => ClassifiedAuthority::UnresolvedPda {
-            address: address.to_string(),
-            slot: Some(slot),
-            reason: "unallocated off-curve PDA address (no private key)".into(),
-        },
-        DispatchedAccount::SystemOffCurvePda { .. } => ClassifiedAuthority::UnresolvedPda {
-            address: address.to_string(),
-            slot: Some(slot),
-            reason: "System-owned empty-data off-curve PDA address".into(),
-        },
+        DispatchedAccount::UnallocatedOffCurve | DispatchedAccount::SystemOffCurvePda { .. } => {
+            if let Some(ms_pda) = match_squads_vault_pda(address, config) {
+                let mut sub_cfg = config.clone();
+                sub_cfg.squads_multisig = None;
+                match classify_authority_address(&ms_pda, fetcher, &sub_cfg, visited, depth + 1)? {
+                    ClassifiedAuthority::SquadsV4Multisig {
+                        multisig_pda,
+                        slot: ms_slot,
+                        threshold,
+                        time_lock_seconds,
+                        voting_signers,
+                        config_authority,
+                        ..
+                    } => ClassifiedAuthority::SquadsV4Multisig {
+                        address: address.to_string(),
+                        multisig_pda,
+                        slot: ms_slot,
+                        threshold,
+                        time_lock_seconds,
+                        voting_signers,
+                        config_authority,
+                    },
+                    other => other,
+                }
+            } else {
+                ClassifiedAuthority::UnresolvedPda {
+                    address: address.to_string(),
+                    slot: Some(slot),
+                    reason: "off-curve PDA address (no private key)".into(),
+                }
+            }
+        }
+        DispatchedAccount::SquadsV4MultisigAccount(parsed) => {
+            let mut sub_signers = Vec::with_capacity(parsed.voting_signers.len());
+            for signer in &parsed.voting_signers {
+                sub_signers.push(classify_authority_address(
+                    signer,
+                    fetcher,
+                    config,
+                    visited,
+                    depth + 1,
+                )?);
+            }
+            let cfg_auth = match &parsed.config_authority {
+                Some(ca) => Some(Box::new(classify_authority_address(
+                    ca,
+                    fetcher,
+                    config,
+                    visited,
+                    depth + 1,
+                )?)),
+                None => None,
+            };
+            ClassifiedAuthority::SquadsV4Multisig {
+                address: address.to_string(),
+                multisig_pda: address.to_string(),
+                slot,
+                threshold: parsed.threshold,
+                time_lock_seconds: parsed.time_lock_seconds,
+                voting_signers: sub_signers,
+                config_authority: cfg_auth,
+            }
+        }
         DispatchedAccount::SplMultisigAccount { parsed, .. } => {
             let mut sub_signers = Vec::with_capacity(parsed.signers.len());
             for signer in &parsed.signers {
@@ -625,6 +719,7 @@ mod dispatch_tests {
         // Owned by rogue program -> rejected as CustomProgramAccount (UnresolvedPda)
         let cfg = DispatchConfig {
             pq_custody_program_id: Some(trusted_prog.clone()),
+            squads_multisig: None,
         };
         assert!(matches!(
             dispatch_fetched_account(&fetched, &cfg),

@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -103,6 +104,82 @@ pub struct FetchedAccount {
 
 pub trait AccountFetcher {
     fn fetch_account(&self, pubkey: &str) -> Result<FetchedAccount, RpcError>;
+
+    fn fetch_accounts(&self, pubkeys: &[&str]) -> Result<Vec<FetchedAccount>, RpcError> {
+        let mut out = Vec::with_capacity(pubkeys.len());
+        for pk in pubkeys {
+            out.push(self.fetch_account(pk)?);
+        }
+        Ok(out)
+    }
+
+    fn prefetch(&self, _pubkeys: &[&str]) -> Result<(), RpcError> {
+        Ok(())
+    }
+}
+
+/// Slot-preserving deduplicating cache that batches misses via `fetch_accounts`.
+pub struct CachingAccountFetcher<'a, F: AccountFetcher> {
+    inner: &'a F,
+    cache: RefCell<BTreeMap<String, FetchedAccount>>,
+}
+
+impl<'a, F: AccountFetcher> CachingAccountFetcher<'a, F> {
+    pub fn new(inner: &'a F) -> Self {
+        Self {
+            inner,
+            cache: RefCell::new(BTreeMap::new()),
+        }
+    }
+}
+
+impl<F: AccountFetcher> AccountFetcher for CachingAccountFetcher<'_, F> {
+    fn prefetch(&self, pubkeys: &[&str]) -> Result<(), RpcError> {
+        let mut missing = Vec::new();
+        let mut seen = BTreeSet::new();
+        {
+            let cache = self.cache.borrow();
+            for &pk in pubkeys {
+                if !cache.contains_key(pk) && seen.insert(pk) {
+                    missing.push(pk);
+                }
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let fetched = self.inner.fetch_accounts(&missing)?;
+        let mut cache = self.cache.borrow_mut();
+        for acc in fetched {
+            cache.insert(acc.pubkey.clone(), acc);
+        }
+        Ok(())
+    }
+
+    fn fetch_account(&self, pubkey: &str) -> Result<FetchedAccount, RpcError> {
+        if let Some(hit) = self.cache.borrow().get(pubkey) {
+            return Ok(hit.clone());
+        }
+        let acc = self.inner.fetch_account(pubkey)?;
+        self.cache
+            .borrow_mut()
+            .insert(pubkey.to_string(), acc.clone());
+        Ok(acc)
+    }
+
+    fn fetch_accounts(&self, pubkeys: &[&str]) -> Result<Vec<FetchedAccount>, RpcError> {
+        self.prefetch(pubkeys)?;
+        let cache = self.cache.borrow();
+        let mut out = Vec::with_capacity(pubkeys.len());
+        for &pk in pubkeys {
+            let acc = cache
+                .get(pk)
+                .cloned()
+                .ok_or_else(|| RpcError::MalformedAccountPayload(format!("missing cached {pk}")))?;
+            out.push(acc);
+        }
+        Ok(out)
+    }
 }
 
 /// Deterministic in-memory account store for offline testing and reproducible snapshots.
@@ -241,6 +318,225 @@ impl AccountFetcher for SolanaRpcClient {
         let text = std::str::from_utf8(&raw).map_err(|e| RpcError::InvalidJson(e.to_string()))?;
         parse_get_account_info_response(pubkey, req_id, text)
     }
+
+    fn fetch_accounts(&self, pubkeys: &[&str]) -> Result<Vec<FetchedAccount>, RpcError> {
+        if pubkeys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut all = Vec::with_capacity(pubkeys.len());
+        // Solana RPC caps getMultipleAccounts at 100 keys per call
+        for chunk in pubkeys.chunks(100) {
+            let req_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "getMultipleAccounts",
+                "params": [
+                    chunk,
+                    {
+                        "encoding": "base64",
+                        "commitment": "confirmed"
+                    }
+                ]
+            });
+            let payload = body.to_string();
+            let response = match self
+                .agent
+                .post(&self.endpoint)
+                .set("Content-Type", "application/json")
+                .send_string(&payload)
+            {
+                Ok(resp) => resp,
+                Err(ureq::Error::Status(code, resp)) => {
+                    return Err(RpcError::HttpStatusError {
+                        status: code,
+                        reason: resp.status_text().to_string(),
+                    });
+                }
+                Err(ureq::Error::Transport(err)) => {
+                    return Err(RpcError::TransportError(err.to_string()));
+                }
+            };
+
+            let limit = self.max_response_bytes.saturating_add(1) as u64;
+            let mut raw = Vec::new();
+            response
+                .into_reader()
+                .take(limit)
+                .read_to_end(&mut raw)
+                .map_err(|e| RpcError::TransportError(e.to_string()))?;
+
+            if raw.len() > self.max_response_bytes {
+                return Err(RpcError::ResponseTooLarge {
+                    max_bytes: self.max_response_bytes,
+                });
+            }
+
+            let text =
+                std::str::from_utf8(&raw).map_err(|e| RpcError::InvalidJson(e.to_string()))?;
+            let batch = parse_get_multiple_accounts_response(chunk, req_id, text)?;
+            all.extend(batch);
+        }
+        Ok(all)
+    }
+}
+
+/// Strictly validates and decodes a Solana JSON-RPC `getMultipleAccounts` response string.
+pub fn parse_get_multiple_accounts_response(
+    pubkeys: &[&str],
+    expected_id: u64,
+    raw_json: &str,
+) -> Result<Vec<FetchedAccount>, RpcError> {
+    let root: Value =
+        serde_json::from_str(raw_json).map_err(|e| RpcError::InvalidJson(e.to_string()))?;
+
+    let version = root
+        .get("jsonrpc")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::InvalidJsonRpcEnvelope("missing 'jsonrpc' string".into()))?;
+    if version != "2.0" {
+        return Err(RpcError::InvalidJsonRpcEnvelope(format!(
+            "expected '2.0', got '{version}'"
+        )));
+    }
+
+    let actual_id = root.get("id").and_then(Value::as_u64);
+    if actual_id != Some(expected_id) {
+        return Err(RpcError::ResponseIdMismatch {
+            expected: expected_id,
+            actual: actual_id,
+        });
+    }
+
+    match (root.get("result"), root.get("error")) {
+        (Some(_), Some(_)) | (None, None) => Err(RpcError::AmbiguousJsonRpcResponse),
+        (None, Some(err_val)) => {
+            let code = err_val.get("code").and_then(Value::as_i64).ok_or_else(|| {
+                RpcError::InvalidJsonRpcEnvelope("error object missing integer 'code'".into())
+            })?;
+            let message = err_val
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown RPC error")
+                .to_string();
+            Err(RpcError::RpcProtocolError { code, message })
+        }
+        (Some(result), None) => {
+            let slot = result
+                .get("context")
+                .and_then(|c| c.get("slot"))
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    RpcError::MalformedAccountPayload("missing integer 'context.slot'".into())
+                })?;
+
+            let values = result
+                .get("value")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    RpcError::MalformedAccountPayload("'result.value' must be an array".into())
+                })?;
+
+            if values.len() != pubkeys.len() {
+                return Err(RpcError::MalformedAccountPayload(format!(
+                    "expected {} account entries in 'result.value', got {}",
+                    pubkeys.len(),
+                    values.len()
+                )));
+            }
+
+            let mut out = Vec::with_capacity(pubkeys.len());
+            for (&pk, val) in pubkeys.iter().zip(values.iter()) {
+                out.push(decode_account_value(pk, slot, val)?);
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn decode_account_value(
+    pubkey: &str,
+    slot: u64,
+    value: &Value,
+) -> Result<FetchedAccount, RpcError> {
+    if value.is_null() {
+        return Ok(FetchedAccount {
+            pubkey: pubkey.to_string(),
+            slot,
+            exists: false,
+            lamports: 0,
+            owner: SYSTEM_PROGRAM_ID.to_string(),
+            executable: false,
+            data: Vec::new(),
+            rent_epoch: None,
+        });
+    }
+
+    let lamports = value
+        .get("lamports")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| RpcError::MalformedAccountPayload("missing u64 'value.lamports'".into()))?;
+
+    let owner = value
+        .get("owner")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| RpcError::MalformedAccountPayload("missing string 'value.owner'".into()))?
+        .to_string();
+
+    let executable = value
+        .get("executable")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| {
+            RpcError::MalformedAccountPayload("missing bool 'value.executable'".into())
+        })?;
+
+    let rent_epoch = match value.get("rentEpoch") {
+        None | Some(Value::Null) => None,
+        Some(re) => Some(re.as_u64().ok_or_else(|| {
+            RpcError::MalformedAccountPayload("'value.rentEpoch' is not a valid u64".into())
+        })?),
+    };
+
+    let data_arr = value.get("data").and_then(Value::as_array).ok_or_else(|| {
+        RpcError::MalformedAccountPayload(
+            "'value.data' must be a 2-element [encoded, encoding] array".into(),
+        )
+    })?;
+    if data_arr.len() != 2 {
+        return Err(RpcError::MalformedAccountPayload(format!(
+            "expected 2 elements in 'value.data', got {}",
+            data_arr.len()
+        )));
+    }
+
+    let encoded_str = data_arr[0].as_str().ok_or_else(|| {
+        RpcError::MalformedAccountPayload("'value.data[0]' must be a string".into())
+    })?;
+    let encoding_label = data_arr[1].as_str().ok_or_else(|| {
+        RpcError::MalformedAccountPayload("'value.data[1]' must be a string".into())
+    })?;
+    if encoding_label != "base64" {
+        return Err(RpcError::UnexpectedAccountEncoding {
+            expected: "base64",
+            actual: encoding_label.to_string(),
+        });
+    }
+
+    let data = BASE64_STANDARD
+        .decode(encoded_str)
+        .map_err(|e| RpcError::InvalidBase64(e.to_string()))?;
+
+    Ok(FetchedAccount {
+        pubkey: pubkey.to_string(),
+        slot,
+        exists: true,
+        lamports,
+        owner,
+        executable,
+        data,
+        rent_epoch,
+    })
 }
 
 /// Strictly validates and decodes a Solana JSON-RPC `getAccountInfo` response string.

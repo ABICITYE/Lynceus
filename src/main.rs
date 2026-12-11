@@ -188,6 +188,7 @@ fn run_scan_rpc(args: &[String]) -> Result<(), String> {
     let mut target_pubkey: Option<String> = None;
     let mut rpc_target = "devnet".to_string();
     let mut pq_program: Option<String> = None;
+    let mut squads_multisig: Option<String> = None;
     let mut current_epoch = 0u64;
     let mut current_unix_timestamp = 0i64;
     let mut json_output = false;
@@ -208,6 +209,14 @@ fn run_scan_rpc(args: &[String]) -> Result<(), String> {
                 pq_program = Some(
                     args.get(i)
                         .ok_or_else(|| "missing value after --pq-program".to_string())?
+                        .clone(),
+                );
+            }
+            "--squads-multisig" => {
+                i += 1;
+                squads_multisig = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value after --squads-multisig".to_string())?
                         .clone(),
                 );
             }
@@ -248,6 +257,7 @@ fn run_scan_rpc(args: &[String]) -> Result<(), String> {
     let options = ScanOptions {
         dispatch: DispatchConfig {
             pq_custody_program_id: pq_program,
+            squads_multisig,
         },
         current_epoch,
         current_unix_timestamp,
@@ -272,7 +282,7 @@ fn print_usage() {
          \x20 lynceus compare <before.json> <after.json> [--json]\n\
          \x20 lynceus demo\n\
          \x20 lynceus pq-demo\n\
-         \x20 lynceus scan-rpc <PUBKEY> [--rpc <devnet|mainnet-beta|testnet|localnet|URL>] [--pq-program <ID>] [--epoch <U64>] [--unix-ts <I64>] [--json]"
+         \x20 lynceus scan-rpc <PUBKEY> [--rpc <devnet|mainnet-beta|testnet|localnet|URL>] [--pq-program <ID>] [--squads-multisig <PUBKEY>] [--epoch <U64>] [--unix-ts <I64>] [--json]"
     );
 }
 

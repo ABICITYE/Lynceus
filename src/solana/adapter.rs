@@ -22,6 +22,7 @@ pub enum AdapterError {
     InvalidWarmupCooldownRate,
     InvalidProgramDataTag(u32),
     InvalidMultisigThreshold { m: u8, n: u8 },
+    InvalidSquadsMultisigLayout(&'static str),
 }
 
 impl fmt::Display for AdapterError {
@@ -39,6 +40,7 @@ impl fmt::Display for AdapterError {
                 "invalid Solana account length: expected exactly {expected} bytes, got {actual}"
             ),
             Self::UninitializedAccount => write!(f, "Solana account is uninitialized"),
+            Self::InvalidSquadsMultisigLayout(msg) => write!(f, "invalid Squads v4 Multisig: {msg}"),
             Self::InvalidBooleanByte(b) => {
                 write!(f, "invalid boolean byte {b} (expected 0 or 1)")
             }
@@ -997,4 +999,139 @@ mod stake_tests {
             }
         }
     }
+}
+
+pub const SQUADS_V4_PROGRAM_ID: &str = "SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf";
+/// Anchor account discriminator `sha256("account:Multisig")[..8]`
+pub const SQUADS_V4_MULTISIG_DISCRIMINATOR: [u8; 8] = [224, 116, 121, 186, 68, 161, 79, 236];
+pub const SQUADS_V4_PERM_INITIATE: u8 = 0x01;
+pub const SQUADS_V4_PERM_VOTE: u8 = 0x02;
+pub const SQUADS_V4_PERM_EXECUTE: u8 = 0x04;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SquadsV4Member {
+    pub pubkey: String,
+    pub permissions_mask: u8,
+}
+
+impl SquadsV4Member {
+    pub fn can_vote(&self) -> bool {
+        (self.permissions_mask & SQUADS_V4_PERM_VOTE) != 0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSquadsV4Multisig {
+    pub create_key: String,
+    /// Non-None when `config_authority != Pubkey::default()`, meaning a single key can unilaterally
+    /// alter members or thresholds on this Squads v4 multisig.
+    pub config_authority: Option<String>,
+    pub threshold: usize,
+    pub time_lock_seconds: u32,
+    pub transaction_index: u64,
+    pub stale_transaction_index: u64,
+    pub rent_collector: Option<String>,
+    pub bump: u8,
+    pub members: Vec<SquadsV4Member>,
+    pub voting_signers: Vec<String>,
+}
+
+/// Parses a canonical Squads v4 `Multisig` PDA account buffer.
+pub fn parse_squads_v4_multisig(data: &[u8]) -> Result<ParsedSquadsV4Multisig, AdapterError> {
+    if data.len() < 100 || data[0..8] != SQUADS_V4_MULTISIG_DISCRIMINATOR {
+        return Err(AdapterError::InvalidSquadsMultisigLayout(
+            "invalid Squads v4 Multisig discriminator or truncated header",
+        ));
+    }
+
+    let create_key = encode_base58(&data[8..40]);
+    let config_auth_bytes: [u8; 32] = data[40..72].try_into().unwrap();
+    let config_authority = if config_auth_bytes == [0u8; 32] {
+        None
+    } else {
+        Some(encode_base58(&config_auth_bytes))
+    };
+
+    let threshold = u16::from_le_bytes(data[72..74].try_into().unwrap()) as usize;
+    let time_lock_seconds = u32::from_le_bytes(data[74..78].try_into().unwrap());
+    let transaction_index = u64::from_le_bytes(data[78..86].try_into().unwrap());
+    let stale_transaction_index = u64::from_le_bytes(data[86..94].try_into().unwrap());
+
+    let (rent_collector, offset_after_rent) = match data[94] {
+        0 => (None, 95usize),
+        1 => {
+            if data.len() < 132 {
+                return Err(AdapterError::InvalidSquadsMultisigLayout(
+                    "truncated Squads v4 Multisig rent_collector option",
+                ));
+            }
+            (Some(encode_base58(&data[95..127])), 127usize)
+        }
+        _ => {
+            return Err(AdapterError::InvalidSquadsMultisigLayout(
+                "invalid Squads v4 Multisig Option discriminant",
+            ));
+        }
+    };
+
+    let bump = data[offset_after_rent];
+    let vec_len_offset = offset_after_rent + 1;
+    let member_count =
+        u32::from_le_bytes(data[vec_len_offset..vec_len_offset + 4].try_into().unwrap()) as usize;
+
+    if member_count == 0 || member_count > 64 {
+        return Err(AdapterError::InvalidSquadsMultisigLayout(
+            "Squads v4 Multisig member count out of bounds (1..=64)",
+        ));
+    }
+
+    let members_start = vec_len_offset + 4;
+    let expected_len = members_start + member_count * 33;
+    if data.len() != expected_len {
+        return Err(AdapterError::InvalidSquadsMultisigLayout(
+            "Squads v4 Multisig buffer length mismatch with member vector",
+        ));
+    }
+
+    let mut members = Vec::with_capacity(member_count);
+    let mut voting_signers = Vec::new();
+    let mut seen_keys = std::collections::BTreeSet::new();
+
+    for i in 0..member_count {
+        let base = members_start + i * 33;
+        let pk = encode_base58(&data[base..base + 32]);
+        if !seen_keys.insert(pk.clone()) {
+            return Err(AdapterError::InvalidSquadsMultisigLayout(
+                "Squads v4 Multisig contains duplicate member pubkey",
+            ));
+        }
+        let permissions_mask = data[base + 32];
+        let member = SquadsV4Member {
+            pubkey: pk.clone(),
+            permissions_mask,
+        };
+        if member.can_vote() {
+            voting_signers.push(pk);
+        }
+        members.push(member);
+    }
+
+    if threshold == 0 || threshold > voting_signers.len() {
+        return Err(AdapterError::InvalidSquadsMultisigLayout(
+            "Squads v4 Multisig threshold exceeds voting members or is zero",
+        ));
+    }
+
+    Ok(ParsedSquadsV4Multisig {
+        create_key,
+        config_authority,
+        threshold,
+        time_lock_seconds,
+        transaction_index,
+        stale_transaction_index,
+        rent_collector,
+        bump,
+        members,
+        voting_signers,
+    })
 }
