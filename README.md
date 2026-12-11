@@ -9,7 +9,7 @@
 
 Replacing a primary wallet key with a post-quantum signature scheme does not secure an on-chain asset if an independent classical (`Ed25519`) authority can still move funds or overwrite the owner.
 
-Consider a treasury holding **1,000,000 USDC** whose primary owner upgrades to a post-quantum policy, while retaining:
+Consider a treasury holding **1,000,000 USDC** whose primary owner upgrades to a real **NIST FIPS 204 (`ML-DSA-44`)** post-quantum key, while retaining:
 
 1. A classical `Ed25519` token delegate with a **10,000 USDC** allowance.
 2. A classical `Ed25519` **2-of-3 recovery multisig** capable of replacing the owner.
@@ -22,6 +22,7 @@ Under a common-cause failure of exposed `Ed25519` keys, the delegate can drain `
 
 ## Core Capabilities
 
+- **Real NIST FIPS 204 (`ML-DSA-44`) Post-Quantum Integration:** Generates, serializes, and verifies genuine **1,312-byte** `ML-DSA-44` verifying keys and **2,420-byte** lattice signatures (`src/pq/mod.rs`), modeling a **2,641-byte** Solana PQ custody PDA (`src/solana/pq_custody.rs`) with replay-protected authorization payloads and explicit cryptographic provenance tracking (`VerifiedFips204MlDsa44` vs. `TopologyModelOnly`).
 - **Common-Cause Failure Domains:** Models shared cryptographic assumptions (`Ed25519`, `Secp256k1`, `Bls12381`, `LatticePq`, `HashBasedPq`, and custom domains) so a 2-of-3 `Ed25519` multisig collapses together under an `Ed25519` failure scenario rather than being treated as independent keys.
 - **Kleene Three-Valued Policy Evaluation (`True` / `False` / `Unknown`):** Evaluates `Signer`, `All`, `Any`, and `Threshold(k, distinct)` policies while preserving uncertainty—unresolved PDAs or unknown controllers never silently evaluate to safe.
 - **Guarded State-Space Exploration & Non-Overlapping Accounting:** Tracks mutable balances, allowances, owner replacements, and privilege escalations across transitions, computing exact maximum loss `max { L(S) }` in integer base units without double-counting overlapping paths.
@@ -48,12 +49,12 @@ Lynceus enforces strict three-valued verdicts so incomplete models or search cut
 
 ## Architecture
 
-    Solana account bytes / JSON fixture + failure scenario
+    Solana account bytes / PQ custody PDA / JSON fixture
                              |
                              v
-                  Solana authority adapter
-              (SPL Token, Token-2022, Multisig,
-                 BPF Upgradeable ProgramData)
+            Solana & FIPS 204 authority adapter
+         (SPL Token, Token-2022, Multisig, ProgramData,
+               ML-DSA-44 1,312B keys / 2,420B sigs)
                              |
                              v
                Validated canonical system model
@@ -71,12 +72,12 @@ Lynceus enforces strict three-valued verdicts so incomplete models or search cut
 ### Repository Structure
 
     lynceus/
-      Cargo.toml                 # Zero-heavy-SDK Rust crate (serde, serde_json; dev: litesvm)
+      Cargo.toml                 # Rust crate (serde, serde_json, fips204; dev: litesvm)
       README.md                  # Project documentation and verification guide
       LICENSE                    # Apache License 2.0
       src/
         lib.rs                   # Library root
-        main.rs                  # Standalone CLI (demo, analyze, compare)
+        main.rs                  # Standalone CLI (pq-demo, demo, analyze, compare)
         core/
           primitive.rs           # Cryptographic failure domain definitions
           principal.rs           # Principal registry and exposure status
@@ -86,9 +87,12 @@ Lynceus enforces strict three-valued verdicts so incomplete models or search cut
           evaluator.rs           # Kleene three-valued policy evaluator
           transition.rs          # Guarded state transitions and checked accounting
           exploration.rs         # Bounded BFS reachability and cycle deduplication
+        pq/
+          mod.rs                 # NIST FIPS 204 ML-DSA-44 keygen, signing, verification & SHA-256
         solana/
           mod.rs                 # Base58 encoder and Solana module exports
           adapter.rs             # SPL Token, Token-2022, Multisig, and ProgramData parsers
+          pq_custody.rs          # 2,641-byte PQ Custody Vault PDA & hybrid recovery enforcement
           resolver.rs            # Snapshot-to-model resolution and JSON fixture schema
         evidence/
           mod.rs                 # Verdict formatting, witness traces, and before/after diffs
@@ -98,7 +102,8 @@ Lynceus enforces strict three-valued verdicts so incomplete models or search cut
         treasury_secured.json           # Stage 3: 0 USDC exposed after delegate revocation
       tests/
         acceptance_suite.rs      # Deterministic T01-T15 formal acceptance test suite
-        litesvm_validation.rs    # End-to-end prediction vs. live LiteSVM SPL Token execution
+        litesvm_validation.rs    # Prediction vs. live LiteSVM SPL Token execution
+        pq_litesvm_e2e.rs        # End-to-end FIPS 204 ML-DSA-44 + LiteSVM custody verification
 
 ---
 
@@ -107,41 +112,31 @@ Lynceus enforces strict three-valued verdicts so incomplete models or search cut
 ### Prerequisites
 - Rust toolchain (`rustc` / `cargo`, 2021 edition)
 
-### 1. Run the 3-Stage Treasury Migration Demo
+### 1. Run the Real NIST FIPS 204 (`ML-DSA-44`) Custody Demo
+
+    cargo run -- pq-demo
+
+This generates real 1,312-byte `ML-DSA-44` keys, serializes a 2,641-byte PQ vault PDA alongside a 165-byte SPL Token account (`1,000,000 USDC`), verifies that a 1-bit tampered 2,420-byte lattice signature is rejected (`InvalidPostQuantumSignature`), and proves progressive exposure reduction (`1,000,000 USDC` -> `10,000 USDC` -> `0 USDC`).
+
+### 2. Run the 3-Stage JSON Fixture Migration Demo & Diff
 
     cargo run -- demo
-
-This evaluates the three reference fixtures under a stipulated `Ed25519` failure scenario:
-
-1. **`treasury_before_migration`** -> `VULNERABLE` (`1,000,000 USDC` exact maximum exposure via 2-step witness: `recovery_replace_owner` -> `transfer_via_owner`)
-2. **`treasury_after_recovery_pq`** -> `VULNERABLE` (`10,000 USDC` exact maximum exposure via `transfer_via_delegate`)
-3. **`treasury_secured`** -> `PROTECTED UNDER MODEL` (`0 USDC` exact maximum exposure)
-
-### 2. Quantify Exposure Reduction Between Two States
-
     cargo run -- compare fixtures/treasury_before.json fixtures/treasury_secured.json
-
-Output:
-
-    === LYNCEUS MIGRATION EXPOSURE DIFF ===
-    Before (treasury_before_migration): VULNERABLE -> 1000000 USDC
-    After  (treasury_secured): PROTECTED UNDER MODEL -> 0 USDC
-    Exact Exposure Reduction: 1000000 USDC
 
 ### 3. Analyze Any Fixture (Human-Readable or JSON Evidence)
 
     cargo run -- analyze fixtures/treasury_before.json
     cargo run -- analyze fixtures/treasury_before.json --json
 
-### 4. Run All Unit, Acceptance (T01-T15), and LiteSVM Validation Tests
+### 4. Run All 19 Unit, Acceptance (T01-T15), FIPS 204 & LiteSVM Tests
 
     cargo test
 
 ---
 
-## Acceptance Test Matrix (T01-T15)
+## Acceptance Test Matrix (T01-T15 & Runtime E2E)
 
-| Test ID | Scenario | Expected Verdict & Exposure |
+| Test ID / Suite | Scenario | Expected Verdict & Exposure |
 |---|---|---|
 | `T01` / `T07` | PQ owner only; complete finite model | `PROTECTED UNDER MODEL` (`0 USDC` exact max) |
 | `T02` / `T09` | Classical delegate (`10k` allowance); stops when consumed | `VULNERABLE` (`10,000 USDC` exact max) |
@@ -155,14 +150,16 @@ Output:
 | `T12` | Classical 2-of-3 multisig under common `Ed25519` failure | Policy evaluates to `True` (common-cause collapse) |
 | `T13` | Hybrid `Ed25519 AND LatticePq` policy under `Ed25519` failure | Policy evaluates to `False` (independent PQ blocks attack) |
 | `T14` | Confirmed `10k` delegate violation + unresolved branch | `VULNERABLE` (`10,000 USDC` lower bound; incomplete coverage) |
+| `litesvm_validation` | Live SPL Token `Transfer` + overdraw rejection + `Revoke` | Matches Lynceus (`10,000 USDC` -> `0 USDC`) to the base unit |
+| `pq_litesvm_e2e` | Real FIPS 204 `ML-DSA-44` 2,641B vault PDA + forged sig + `LiteSVM` | Rejects forged 2,420B sig; proves `1M` -> `10k` -> `0 USDC` |
 
 ---
 
 ## Scope, Limitations & Hackathon Disclosure
 
-- **Diagnostic verification engine:** Lynceus evaluates authorization composition and cryptographic failure propagation; it does not introduce a new signature primitive or perform quantum key recovery.
+- **Diagnostic verification engine:** Lynceus evaluates authorization composition, cryptographic failure propagation, and FIPS 204 `ML-DSA-44` custody policies; it does not perform quantum key recovery.
 - **Model boundaries:** `PROTECTED UNDER MODEL` applies strictly to the modeled accounts, transitions, and stipulated failure domains. Arbitrary Solana bytecode decompilation is out of scope for v0.1; unresolved PDA controllers and unsupported Token-2022 extensions are flagged as `UNKNOWN`.
-- **Pre-existing work disclosure:** Built for the **Quantum Solana Hackathon** (Readiness track) by **Abicity (`ABICITYE`)**. The formal specification and threat model were drafted prior to implementation; all Rust engine code, Solana binary parsers, fixtures, CLI, and `LiteSVM` validation tests were implemented during the competition window.
+- **Pre-existing work disclosure:** Built for the **Quantum Solana Hackathon** (Readiness track) by **Abicity (`ABICITYE`)**. The formal specification and threat model were drafted prior to implementation; all Rust engine code, NIST FIPS 204 `ML-DSA-44` integration, Solana binary parsers, fixtures, CLI, and `LiteSVM` validation tests were implemented during the competition window.
 
 ---
 
