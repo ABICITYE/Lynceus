@@ -1,5 +1,6 @@
 pub mod adapter;
 pub mod dispatch;
+pub mod live_scan;
 pub mod pq_custody;
 pub mod resolver;
 pub mod rpc;

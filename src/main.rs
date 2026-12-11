@@ -12,8 +12,11 @@ use lynceus::pq::{
     custody_authorization_message, MlDsa44Keypair, ML_DSA_44_PK_LEN, ML_DSA_44_SIG_LEN,
 };
 use lynceus::solana::adapter::{parse_spl_token_account, SPL_TOKEN_ACCOUNT_LEN};
+use lynceus::solana::dispatch::DispatchConfig;
+use lynceus::solana::live_scan::{format_live_scan_human_report, scan_solana_account, ScanOptions};
 use lynceus::solana::pq_custody::{PqCustodyVaultAccount, RecoveryPolicyMode};
 use lynceus::solana::resolver::{FixtureBundle, ModelMetadata};
+use lynceus::solana::rpc::SolanaRpcClient;
 
 fn load_and_run(path: &str) -> Result<(FixtureBundle, AnalysisReport), String> {
     let raw = fs::read_to_string(path).map_err(|e| format!("failed to read '{path}': {e}"))?;
@@ -181,6 +184,86 @@ fn run_real_pq_demo() -> Result<(), String> {
     Ok(())
 }
 
+fn run_scan_rpc(args: &[String]) -> Result<(), String> {
+    let mut target_pubkey: Option<String> = None;
+    let mut rpc_target = "devnet".to_string();
+    let mut pq_program: Option<String> = None;
+    let mut current_epoch = 0u64;
+    let mut current_unix_timestamp = 0i64;
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json_output = true,
+            "--rpc" => {
+                i += 1;
+                rpc_target = args
+                    .get(i)
+                    .ok_or_else(|| "missing value after --rpc".to_string())?
+                    .clone();
+            }
+            "--pq-program" => {
+                i += 1;
+                pq_program = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value after --pq-program".to_string())?
+                        .clone(),
+                );
+            }
+            "--epoch" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "missing value after --epoch".to_string())?;
+                current_epoch = raw
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --epoch '{raw}': {e}"))?;
+            }
+            "--unix-ts" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "missing value after --unix-ts".to_string())?;
+                current_unix_timestamp = raw
+                    .parse::<i64>()
+                    .map_err(|e| format!("invalid --unix-ts '{raw}': {e}"))?;
+            }
+            flag if flag.starts_with("--") => {
+                return Err(format!("unknown flag '{flag}'"));
+            }
+            pos => {
+                if target_pubkey.is_some() {
+                    return Err(format!("unexpected extra argument '{pos}'"));
+                }
+                target_pubkey = Some(pos.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    let pubkey = target_pubkey
+        .ok_or_else(|| "usage: lynceus scan-rpc <PUBKEY> [--rpc ...] [--json]".to_string())?;
+    let client = SolanaRpcClient::new(&rpc_target).map_err(|e| e.to_string())?;
+    let options = ScanOptions {
+        dispatch: DispatchConfig {
+            pq_custody_program_id: pq_program,
+        },
+        current_epoch,
+        current_unix_timestamp,
+        upgrade_bypasses_custody: true,
+    };
+
+    let report = scan_solana_account(&pubkey, client.endpoint(), &client, &options)
+        .map_err(|e| e.to_string())?;
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    } else {
+        print!("{}", format_live_scan_human_report(&report));
+    }
+    Ok(())
+}
+
 fn print_usage() {
     eprintln!(
         "Lynceus -- Cryptographic failure propagation & authorization resilience engine\n\
@@ -188,12 +271,20 @@ fn print_usage() {
          \x20 lynceus analyze <fixture.json> [--json]\n\
          \x20 lynceus compare <before.json> <after.json> [--json]\n\
          \x20 lynceus demo\n\
-         \x20 lynceus pq-demo"
+         \x20 lynceus pq-demo\n\
+         \x20 lynceus scan-rpc <PUBKEY> [--rpc <devnet|mainnet-beta|testnet|localnet|URL>] [--pq-program <ID>] [--epoch <U64>] [--unix-ts <I64>] [--json]"
     );
 }
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if args.get(1).map(String::as_str) == Some("scan-rpc") {
+        if let Err(err) = run_scan_rpc(&args[2..]) {
+            eprintln!("Error: {err}");
+            process::exit(1);
+        }
+        return;
+    }
     let json_output = args.iter().any(|a| a == "--json");
     let positional: Vec<&str> = args
         .iter()
