@@ -85,6 +85,17 @@ pub struct StakeExposureBreakdown {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemediationStep {
+    pub priority: u8,
+    pub action_id: String,
+    pub title: String,
+    pub target_address: String,
+    pub rationale: String,
+    pub exposure_reduced_base_units: Option<u64>,
+    pub resulting_verdict_hint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveScanReport {
     pub target_pubkey: String,
     pub cluster: String,
@@ -98,6 +109,7 @@ pub struct LiveScanReport {
     pub stake_breakdown: Option<StakeExposureBreakdown>,
     pub pq_provenance: Vec<(String, PqEnforcementLevel)>,
     pub analysis: AnalysisReport,
+    pub remediations: Vec<RemediationStep>,
 }
 
 fn known_verified_mint_symbol(mint_pubkey: &str) -> &'static str {
@@ -422,6 +434,187 @@ fn build_consistency(fetched: &[FetchedAccountSummary]) -> SnapshotConsistency {
     }
 }
 
+fn has_ed25519_domain(path: &ResolvedControlPath) -> bool {
+    path.cryptographic_domains
+        .iter()
+        .any(|d| d.starts_with("Ed25519"))
+}
+
+/// Synthesizes prioritized, quantitative hardening actions from the resolved control paths
+/// and formal reachability analysis.
+pub fn synthesize_remediations(
+    target_pubkey: &str,
+    target_kind: &str,
+    control_paths: &[ResolvedControlPath],
+    analysis: &AnalysisReport,
+) -> Vec<RemediationStep> {
+    let mut steps = Vec::new();
+    let mut next_priority = 1u8;
+
+    let observed = analysis.exposure.observed_loss;
+    let exact_max = analysis.exposure.exact_maximum;
+
+    for path in control_paths {
+        if (path.role == "token_delegate" || path.role == "permanent_delegate")
+            && has_ed25519_domain(path)
+        {
+            let is_perm = path.role == "permanent_delegate";
+            steps.push(RemediationStep {
+                priority: next_priority,
+                action_id: if is_perm {
+                    "REVOKE_OR_MIGRATE_PERMANENT_DELEGATE".into()
+                } else {
+                    "REVOKE_CLASSICAL_TOKEN_DELEGATE".into()
+                },
+                title: if is_perm {
+                    "Migrate Token-2022 PermanentDelegate away from classical Ed25519".into()
+                } else {
+                    "Revoke classical Ed25519 SPL Token delegate approval".into()
+                },
+                target_address: target_pubkey.to_string(),
+                rationale: format!(
+                    "Delegate {} relies solely on Ed25519 ({}); a common-cause Ed25519 break allows immediate unauthorized outflow without owner approval.",
+                    path.address, path.classification
+                ),
+                exposure_reduced_base_units: exact_max.or(Some(observed)),
+                resulting_verdict_hint: "Eliminates delegate drain vector (INV-01 / INV-04)".into(),
+            });
+            next_priority += 1;
+        }
+    }
+
+    for path in control_paths {
+        if matches!(
+            path.role.as_str(),
+            "token_owner"
+                | "wallet_owner"
+                | "stake_withdrawer"
+                | "mint_authority"
+                | "freeze_authority"
+        ) && has_ed25519_domain(path)
+        {
+            steps.push(RemediationStep {
+                priority: next_priority,
+                action_id: "MIGRATE_AUTHORITY_TO_PQ_VAULT".into(),
+                title: format!(
+                    "Migrate '{}' from {} to a FIPS 204 ML-DSA-44 (LYNC_PQ1) custody vault",
+                    path.role, path.classification
+                ),
+                target_address: path.address.clone(),
+                rationale: format!(
+                    "Authority {} ({}) collapses completely under a single-domain Ed25519 compromise because all signers share the Ed25519 failure domain.",
+                    path.address, path.classification
+                ),
+                exposure_reduced_base_units: exact_max.or(Some(observed)),
+                resulting_verdict_hint: "PROTECTED UNDER MODEL (under Ed25519 failure domain)".into(),
+            });
+            next_priority += 1;
+        }
+    }
+
+    for path in control_paths {
+        if path.classification == "PqCustodyVault(ML-DSA-44)"
+            && path
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("Classical2Of3Ed25519")
+        {
+            steps.push(RemediationStep {
+                priority: next_priority,
+                action_id: "UPGRADE_PQ_VAULT_RECOVERY_TO_HYBRID".into(),
+                title: "Upgrade LYNC_PQ1 recovery policy to HybridEd25519AndMlDsa44".into(),
+                target_address: path.address.clone(),
+                rationale: "Primary spending is ML-DSA-44 protected, but classical 2-of-3 Ed25519 recovery can still rotate the vault owner under an Ed25519 break (INV-02 / INV-03).".into(),
+                exposure_reduced_base_units: exact_max.or(Some(observed)),
+                resulting_verdict_hint: "PROTECTED UNDER MODEL".into(),
+            });
+            next_priority += 1;
+        }
+    }
+
+    for path in control_paths {
+        if path.role.ends_with(".config_authority") {
+            steps.push(RemediationStep {
+                priority: next_priority,
+                action_id: "REMOVE_SQUADS_CONFIG_AUTHORITY".into(),
+                title: "Set Squads v4 Multisig config_authority to Pubkey::default() (autonomous)"
+                    .into(),
+                target_address: path.address.clone(),
+                rationale: "A non-zero config_authority can unilaterally modify Squads members or lower the approval threshold without a multisig vote.".into(),
+                exposure_reduced_base_units: None,
+                resulting_verdict_hint: "Removes unilateral governance override".into(),
+            });
+            next_priority += 1;
+        }
+    }
+
+    for path in control_paths {
+        if path.role == "upgrade_authority" && has_ed25519_domain(path) {
+            steps.push(RemediationStep {
+                priority: next_priority,
+                action_id: "HARDEN_PROGRAM_UPGRADE_AUTHORITY".into(),
+                title: "Transfer BPF program upgrade_authority to PQ governance PDA or make immutable"
+                    .into(),
+                target_address: path.address.clone(),
+                rationale: "A classical Ed25519 upgrade_authority can replace program bytecode and bypass custody invariants.".into(),
+                exposure_reduced_base_units: None,
+                resulting_verdict_hint: "Eliminates UpgradeBypassCustody vector".into(),
+            });
+            next_priority += 1;
+        }
+    }
+
+    for path in control_paths {
+        if path.classification == "UnresolvedPda" {
+            steps.push(RemediationStep {
+                priority: next_priority,
+                action_id: "RESOLVE_OFF_CURVE_PDA_CONTROLLER".into(),
+                title: format!(
+                    "Supply Squads v4 multisig PDA or custom program model for '{}'",
+                    path.role
+                ),
+                target_address: path.address.clone(),
+                rationale: format!(
+                    "Off-curve PDA {} ({}) cannot be verified from a single account fetch; re-run with `--squads-multisig <MULTISIG_PDA>` if controlled by Squads v4.",
+                    path.address,
+                    path.detail.as_deref().unwrap_or("unmodeled program")
+                ),
+                exposure_reduced_base_units: None,
+                resulting_verdict_hint: "Resolves UNKNOWN verdict into exact exposure bounds".into(),
+            });
+            next_priority += 1;
+        }
+    }
+
+    if steps.is_empty() && target_kind != "UnallocatedOnCurve" {
+        steps.push(RemediationStep {
+            priority: 1,
+            action_id: "NO_ACTION_REQUIRED".into(),
+            title: "No classical Ed25519 single-domain exposure paths detected in modeled graph"
+                .into(),
+            target_address: target_pubkey.to_string(),
+            rationale: "All resolved control paths require independent post-quantum (ML-DSA-44) approval or are permanently renounced.".into(),
+            exposure_reduced_base_units: Some(0),
+            resulting_verdict_hint: analysis.verdict.as_str().to_string(),
+        });
+    }
+
+    steps
+}
+
+impl LiveScanReport {
+    fn with_synthesized_remediations(mut self) -> Self {
+        self.remediations = synthesize_remediations(
+            &self.target_pubkey,
+            &self.target_kind,
+            &self.control_paths,
+            &self.analysis,
+        );
+        self
+    }
+}
+
 /// Fetches a target Solana account and recursively resolves its linked authorities & Mint/ProgramData
 /// dependencies into a formal Lynceus reachability analysis report.
 pub fn scan_solana_account<F: AccountFetcher>(
@@ -551,8 +744,10 @@ pub fn scan_solana_account<F: AccountFetcher>(
                 control_paths: acc.control_paths,
                 stake_breakdown: None,
                 pq_provenance: acc.pq_provenance,
+                remediations: Vec::new(),
                 analysis,
-            })
+            }
+            .with_synthesized_remediations())
         }
         DispatchedAccount::UnallocatedOnCurve => {
             let (owner_policy, _) = acc.classify_and_bind(
@@ -582,8 +777,10 @@ pub fn scan_solana_account<F: AccountFetcher>(
                 control_paths: acc.control_paths,
                 stake_breakdown: None,
                 pq_provenance: acc.pq_provenance,
+                remediations: Vec::new(),
                 analysis,
-            })
+            }
+            .with_synthesized_remediations())
         }
         other => {
             acc.has_unresolved = true;
@@ -752,8 +949,10 @@ fn scan_spl_token_target<F: AccountFetcher>(
         control_paths: acc.control_paths.clone(),
         stake_breakdown: None,
         pq_provenance: acc.pq_provenance.clone(),
+        remediations: Vec::new(),
         analysis,
-    })
+    }
+    .with_synthesized_remediations())
 }
 
 fn resolve_mint_governance_paths<F: AccountFetcher>(
@@ -794,6 +993,24 @@ fn scan_spl_mint_target<F: AccountFetcher>(
     if mint.has_unsupported_extensions {
         acc.has_unresolved = true;
     }
+
+    let mut mint_batch: Vec<&str> = Vec::new();
+    if let Some(ma) = &mint.mint_authority {
+        mint_batch.push(ma.as_str());
+    }
+    if let Some(fa) = &mint.freeze_authority {
+        mint_batch.push(fa.as_str());
+    }
+    if let Some(ca) = &mint.mint_close_authority {
+        mint_batch.push(ca.as_str());
+    }
+    if let Some(pd) = &mint.permanent_delegate {
+        mint_batch.push(pd.as_str());
+    }
+    if let Some(sqds) = &options.dispatch.squads_multisig {
+        mint_batch.push(sqds.as_str());
+    }
+    fetcher.prefetch(&mint_batch)?;
 
     let mut authority_policies = resolve_mint_governance_paths(mint, fetcher, options, acc)?;
     if let Some(pd) = &mint.permanent_delegate {
@@ -842,8 +1059,10 @@ fn scan_spl_mint_target<F: AccountFetcher>(
         control_paths: acc.control_paths.clone(),
         stake_breakdown: None,
         pq_provenance: acc.pq_provenance.clone(),
+        remediations: Vec::new(),
         analysis,
-    })
+    }
+    .with_synthesized_remediations())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -858,6 +1077,15 @@ fn scan_stake_target<F: AccountFetcher>(
     actions: &[Action],
     scenario: &FailureScenario,
 ) -> Result<LiveScanReport, RpcError> {
+    let mut stake_batch: Vec<&str> = vec![stake.withdrawer.as_str(), stake.staker.as_str()];
+    if let Some(cust) = &stake.lockup_custodian {
+        stake_batch.push(cust.as_str());
+    }
+    if let Some(sqds) = &options.dispatch.squads_multisig {
+        stake_batch.push(sqds.as_str());
+    }
+    fetcher.prefetch(&stake_batch)?;
+
     let (withdrawer_policy, rec_policy) = acc.classify_and_bind(
         "stake_withdrawer",
         &stake.withdrawer,
@@ -955,8 +1183,10 @@ fn scan_stake_target<F: AccountFetcher>(
         control_paths: acc.control_paths.clone(),
         stake_breakdown: Some(breakdown),
         pq_provenance: acc.pq_provenance.clone(),
+        remediations: Vec::new(),
         analysis,
-    })
+    }
+    .with_synthesized_remediations())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1015,8 +1245,10 @@ fn scan_program_data_target<F: AccountFetcher>(
         control_paths: acc.control_paths.clone(),
         stake_breakdown: None,
         pq_provenance: acc.pq_provenance.clone(),
+        remediations: Vec::new(),
         analysis,
-    })
+    }
+    .with_synthesized_remediations())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1056,8 +1288,10 @@ fn finalize_unknown_report(
         control_paths: acc.control_paths.clone(),
         stake_breakdown,
         pq_provenance: acc.pq_provenance.clone(),
+        remediations: Vec::new(),
         analysis,
-    })
+    }
+    .with_synthesized_remediations())
 }
 
 /// Formats a `LiveScanReport` as an operator-grade human-readable security audit report.
@@ -1163,6 +1397,31 @@ pub fn format_live_scan_human_report(report: &LiveScanReport) -> String {
         let _ = writeln!(out, "\n--- VERIFIED POST-QUANTUM PROVENANCE ---");
         for (id, level) in &report.pq_provenance {
             let _ = writeln!(out, "  - {id}: {level:?}");
+        }
+    }
+
+    if !report.remediations.is_empty() {
+        let _ = writeln!(out, "\n--- RECOMMENDED REMEDIATION PLAN ---");
+        for step in &report.remediations {
+            let savings = match step.exposure_reduced_base_units {
+                Some(amt)
+                    if report.target_kind != "UpgradeableProgram"
+                        && report.target_kind != "UpgradeableProgramData" =>
+                {
+                    format!(
+                        " [reduces exposure by {}]",
+                        format_token_amount(amt, report.asset_decimals, &report.asset_symbol)
+                    )
+                }
+                _ => String::new(),
+            };
+            let _ = writeln!(
+                out,
+                "  {}. [{}] {}{}",
+                step.priority, step.action_id, step.title, savings
+            );
+            let _ = writeln!(out, "      target: {}", step.target_address);
+            let _ = writeln!(out, "      why:    {}", step.rationale);
         }
     }
 
@@ -1950,5 +2209,102 @@ mod squads_and_batch_tests {
             .control_paths
             .iter()
             .any(|p| p.classification == "SquadsV4Multisig(2-of-3)"));
+    }
+}
+
+#[cfg(test)]
+mod remediation_tests {
+    use super::*;
+    use crate::pq::MlDsa44Keypair;
+    use crate::solana::pq_custody::PqCustodyVaultAccount;
+    use crate::solana::rpc::{InMemoryAccountFetcher, SPL_TOKEN_PROGRAM_ID};
+    use solana_keypair::Keypair;
+    use solana_signer::Signer;
+
+    #[test]
+    fn m01_and_m02_synthesizes_delegate_and_pq_migration_remediations() {
+        let mut store = InMemoryAccountFetcher::new(9000);
+        let pq_prog = Keypair::new().pubkey().to_string();
+        let vault_addr = Keypair::new().pubkey().to_bytes();
+        let mint = Keypair::new().pubkey().to_bytes();
+        let delegate = Keypair::new().pubkey().to_bytes();
+        let token_addr = Keypair::new().pubkey().to_string();
+
+        let owner_kp = MlDsa44Keypair::generate().unwrap();
+        let rec_kp = MlDsa44Keypair::generate().unwrap();
+        let vault = PqCustodyVaultAccount {
+            owner_ml_dsa_44: owner_kp.verifying_key().clone(),
+            recovery_mode: RecoveryPolicyMode::Classical2Of3Ed25519,
+            recovery_ml_dsa_44: rec_kp.verifying_key().clone(),
+            nonce: 0,
+        };
+
+        let mut mint_buf = vec![0u8; 82];
+        mint_buf[36..44].copy_from_slice(&1_000_000_000_000u64.to_le_bytes());
+        mint_buf[44] = 6;
+        mint_buf[45] = 1;
+
+        let mut tok_buf = vec![0u8; 165];
+        tok_buf[0..32].copy_from_slice(&mint);
+        tok_buf[32..64].copy_from_slice(&vault_addr);
+        tok_buf[64..72].copy_from_slice(&500_000_000_000u64.to_le_bytes());
+        tok_buf[72..76].copy_from_slice(&1u32.to_le_bytes());
+        tok_buf[76..108].copy_from_slice(&delegate);
+        tok_buf[108] = 1;
+        tok_buf[121..129].copy_from_slice(&25_000_000_000u64.to_le_bytes());
+
+        store.insert(FetchedAccount {
+            pubkey: crate::solana::encode_base58(&mint),
+            slot: 9000,
+            exists: true,
+            lamports: 1_461_600,
+            owner: SPL_TOKEN_PROGRAM_ID.into(),
+            executable: false,
+            data: mint_buf,
+            rent_epoch: Some(0),
+        });
+        store.insert(FetchedAccount {
+            pubkey: crate::solana::encode_base58(&vault_addr),
+            slot: 9000,
+            exists: true,
+            lamports: 25_000_000,
+            owner: pq_prog.clone(),
+            executable: false,
+            data: vault.to_bytes(),
+            rent_epoch: Some(0),
+        });
+        store.insert(FetchedAccount {
+            pubkey: token_addr.clone(),
+            slot: 9000,
+            exists: true,
+            lamports: 2_039_280,
+            owner: SPL_TOKEN_PROGRAM_ID.into(),
+            executable: false,
+            data: tok_buf,
+            rent_epoch: Some(0),
+        });
+
+        let opts = ScanOptions {
+            dispatch: DispatchConfig {
+                pq_custody_program_id: Some(pq_prog),
+                squads_multisig: None,
+            },
+            ..ScanOptions::default()
+        };
+
+        let report = scan_solana_account(&token_addr, "test-cluster", &store, &opts).unwrap();
+        assert!(report
+            .remediations
+            .iter()
+            .any(|r| r.action_id == "REVOKE_CLASSICAL_TOKEN_DELEGATE"));
+        assert!(report
+            .remediations
+            .iter()
+            .any(|r| r.action_id == "UPGRADE_PQ_VAULT_RECOVERY_TO_HYBRID"));
+
+        let human = format_live_scan_human_report(&report);
+        assert!(human.contains("--- RECOMMENDED REMEDIATION PLAN ---"));
+        assert!(human.contains("REVOKE_CLASSICAL_TOKEN_DELEGATE"));
+        assert!(human.contains("UPGRADE_PQ_VAULT_RECOVERY_TO_HYBRID"));
     }
 }
