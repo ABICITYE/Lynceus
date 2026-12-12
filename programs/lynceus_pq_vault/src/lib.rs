@@ -126,7 +126,8 @@ pub fn sha256_hex(data: &[u8]) -> String {
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in padded.as_chunks::<64>().0 {
+    #[allow(clippy::chunks_exact_to_as_chunks)]
+    for chunk in padded.chunks_exact(64) {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes(chunk[i * 4..(i + 1) * 4].try_into().unwrap());
@@ -225,6 +226,7 @@ pub fn process_instruction(
 ///   1. `[writable]` vault_pda (`["pq_vault", create_key]`, pre-allocated 2,641 bytes owned by program_id)
 ///   2. `[]` owner_pk_account (1,312-byte account holding initial owner ML-DSA-44 verifying key)
 ///   3. `[]` recovery_pk_account (1,312-byte account holding recovery ML-DSA-44 verifying key)
+#[inline(never)]
 fn process_initialize_vault(
     program_id: &Pubkey,
     accounts: &[AccountInfo],
@@ -255,10 +257,20 @@ fn process_initialize_vault(
     if owner_bytes.len() != PK_LEN || recovery_bytes.len() != PK_LEN {
         return Err(ProgramError::InvalidAccountData);
     }
-    let owner_arr: [u8; PK_LEN] = owner_bytes.as_ref().try_into().unwrap();
-    let rec_arr: [u8; PK_LEN] = recovery_bytes.as_ref().try_into().unwrap();
-    PublicKey::try_from_bytes(owner_arr).map_err(|_| ProgramError::InvalidAccountData)?;
-    PublicKey::try_from_bytes(rec_arr).map_err(|_| ProgramError::InvalidAccountData)?;
+    let owner_arr: Box<[u8; PK_LEN]> = owner_bytes
+        .as_ref()
+        .to_vec()
+        .into_boxed_slice()
+        .try_into()
+        .unwrap();
+    let rec_arr: Box<[u8; PK_LEN]> = recovery_bytes
+        .as_ref()
+        .to_vec()
+        .into_boxed_slice()
+        .try_into()
+        .unwrap();
+    PublicKey::try_from_bytes(*owner_arr).map_err(|_| ProgramError::InvalidAccountData)?;
+    PublicKey::try_from_bytes(*rec_arr).map_err(|_| ProgramError::InvalidAccountData)?;
 
     let mut vault_data = vault_acc.try_borrow_mut_data()?;
     if vault_data.len() != PQ_VAULT_ACCOUNT_LEN {
@@ -271,8 +283,8 @@ fn process_initialize_vault(
     vault_data[0..8].copy_from_slice(PQ_VAULT_MAGIC);
     vault_data[8] = recovery_mode as u8;
     vault_data[9..17].copy_from_slice(&0u64.to_le_bytes());
-    vault_data[17..17 + PK_LEN].copy_from_slice(&owner_arr);
-    vault_data[17 + PK_LEN..PQ_VAULT_ACCOUNT_LEN].copy_from_slice(&rec_arr);
+    vault_data[17..17 + PK_LEN].copy_from_slice(&*owner_arr);
+    vault_data[17 + PK_LEN..PQ_VAULT_ACCOUNT_LEN].copy_from_slice(&*rec_arr);
     Ok(())
 }
 
@@ -282,6 +294,7 @@ fn process_initialize_vault(
 ///   0. `[signer]` uploader
 ///   1. `[]` vault_pda
 ///   2. `[writable]` sig_buf_pda (`["sig_buf", vault_pda, target_nonce]`, 2,469 bytes owned by program_id)
+#[inline(never)]
 fn process_upload_signature_chunk(
     program_id: &Pubkey,
     accounts: &[AccountInfo],
@@ -357,6 +370,7 @@ fn process_upload_signature_chunk(
     Ok(())
 }
 
+#[inline(never)]
 fn verify_and_consume_pq_signature(
     program_id: &Pubkey,
     vault_acc: &AccountInfo,
@@ -384,9 +398,15 @@ fn verify_and_consume_pq_signature(
         return Err(ProgramError::InvalidAccountData);
     }
 
-    let sig_arr: [u8; SIG_LEN] = buf[49..49 + SIG_LEN].try_into().unwrap();
-    let pk = PublicKey::try_from_bytes(*verifying_pk_bytes)
-        .map_err(|_| ProgramError::InvalidAccountData)?;
+    let sig_arr: Box<[u8; SIG_LEN]> = buf[49..49 + SIG_LEN]
+        .to_vec()
+        .into_boxed_slice()
+        .try_into()
+        .unwrap();
+    let pk = Box::new(
+        PublicKey::try_from_bytes(*verifying_pk_bytes)
+            .map_err(|_| ProgramError::InvalidAccountData)?,
+    );
     if !pk.verify(message, &sig_arr, CUSTODY_CONTEXT) {
         return Err(ProgramError::MissingRequiredSignature);
     }
@@ -403,6 +423,7 @@ fn verify_and_consume_pq_signature(
 ///   1. `[writable]` sig_buf_pda
 ///   2. `[]` new_owner_pk_account (1,312-byte account holding new owner ML-DSA-44 key)
 ///      3..5. `[signer]` classical guardian signers (2 required in Classical2Of3Ed25519; >=1 in Hybrid)
+#[inline(never)]
 fn process_rotate_recovery_owner(
     program_id: &Pubkey,
     accounts: &[AccountInfo],
@@ -426,9 +447,14 @@ fn process_rotate_recovery_owner(
     if new_owner_bytes.len() != PK_LEN {
         return Err(ProgramError::InvalidAccountData);
     }
-    let new_owner_arr: [u8; PK_LEN] = new_owner_bytes.as_ref().try_into().unwrap();
-    PublicKey::try_from_bytes(new_owner_arr).map_err(|_| ProgramError::InvalidAccountData)?;
-    let new_owner_fp = sha256_hex(&new_owner_arr);
+    let new_owner_arr: Box<[u8; PK_LEN]> = new_owner_bytes
+        .as_ref()
+        .to_vec()
+        .into_boxed_slice()
+        .try_into()
+        .unwrap();
+    PublicKey::try_from_bytes(*new_owner_arr).map_err(|_| ProgramError::InvalidAccountData)?;
+    let new_owner_fp = sha256_hex(&*new_owner_arr);
 
     let mut vault_data = vault_acc.try_borrow_mut_data()?;
     if vault_data.len() != PQ_VAULT_ACCOUNT_LEN || &vault_data[0..8] != PQ_VAULT_MAGIC {
@@ -436,7 +462,9 @@ fn process_rotate_recovery_owner(
     }
     let mode = RecoveryPolicyMode::from_u8(vault_data[8])?;
     let nonce = u64::from_le_bytes(vault_data[9..17].try_into().unwrap());
-    let rec_pk: [u8; PK_LEN] = vault_data[17 + PK_LEN..PQ_VAULT_ACCOUNT_LEN]
+    let rec_pk: Box<[u8; PK_LEN]> = vault_data[17 + PK_LEN..PQ_VAULT_ACCOUNT_LEN]
+        .to_vec()
+        .into_boxed_slice()
         .try_into()
         .unwrap();
 
@@ -467,7 +495,7 @@ fn process_rotate_recovery_owner(
         }
     }
 
-    vault_data[17..17 + PK_LEN].copy_from_slice(&new_owner_arr);
+    vault_data[17..17 + PK_LEN].copy_from_slice(&*new_owner_arr);
     vault_data[9..17].copy_from_slice(&nonce.saturating_add(1).to_le_bytes());
     Ok(())
 }
@@ -481,6 +509,7 @@ fn process_rotate_recovery_owner(
 ///   3. `[writable]` source_token_account
 ///   4. `[writable]` destination_token_account
 ///   5. `[]` spl_token_program
+#[inline(never)]
 fn process_execute_spl_transfer(
     program_id: &Pubkey,
     accounts: &[AccountInfo],
@@ -516,7 +545,11 @@ fn process_execute_spl_transfer(
         return Err(ProgramError::UninitializedAccount);
     }
     let nonce = u64::from_le_bytes(vault_data[9..17].try_into().unwrap());
-    let owner_pk: [u8; PK_LEN] = vault_data[17..17 + PK_LEN].try_into().unwrap();
+    let owner_pk: Box<[u8; PK_LEN]> = vault_data[17..17 + PK_LEN]
+        .to_vec()
+        .into_boxed_slice()
+        .try_into()
+        .unwrap();
 
     let dest_str = encode_pubkey_base58(&dest_token_acc.key.to_bytes());
     let target_spec = format!("{dest_str}:{amount}");

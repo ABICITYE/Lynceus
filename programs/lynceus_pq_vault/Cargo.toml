@@ -1,3 +1,4 @@
+
 [package]
 name = "lynceus_pq_vault"
 version = "0.1.0"
@@ -9,7 +10,7 @@ license = "Apache-2.0"
 crate-type = ["cdylib", "lib"]
 
 [dependencies]
-fips204 = { version = "=0.4.6", default-features = false }
+fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-44"] }
 solana-program = "2.2"
 
 [features]

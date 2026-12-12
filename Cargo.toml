@@ -1,5 +1,6 @@
 [workspace]
-members = [".", "programs/lynceus_pq_vault"]
+exclude = ["programs/lynceus_pq_vault"]
+members = ["."]
 resolver = "2"
 
 [package]

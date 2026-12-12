@@ -17,3 +17,17 @@ Cryptographic failure propagation, formal invariant reachability, and Solana vau
 
 ## Verification
 - `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`
+
+## Post-Quantum SBF Execution Benchmarks & Constraints
+
+Compiling `programs/lynceus_pq_vault` (`lynceus_pq_vault.so`, 132 KB) with `cargo-build-sbf` and executing it inside `LiteSVM` (`tests/pq_litesvm_e2e.rs`) yields the following runtime telemetry and compiler diagnostics:
+
+| Instruction / Stage | SBF VM Outcome | Measured Compute Units | Empirical Observation |
+| :--- | :--- | :--- | :--- |
+| `UploadSignatureChunk` (Tags `1.0`, `1.1`, `1.2`) | **Succeeded** | `2,406` + `2,416` + `2,417` (**7,239** SBF instruction CUs; **11,739 CUs** including tx base metering) | Stages a `2,420`-byte NIST FIPS 204 `ML-DSA-44` signature across three MTU-safe transactions (`850 + 850 + 720` bytes) within Solana's `1,232`-byte packet limit. |
+| `InitializeVault` (Tag `0`) | `AccessViolation` (`0x1ffffdfb0`) | `7,068 CUs` | Aborts with an unallocated-region write fault `8,272` bytes below `MM_STACK_START` (`0x200000000`), consistent with exceeding Solana's `4,096`-byte SBF stack frame limit during FIPS 204 key deserialization. |
+| `ExecuteSplTransfer` (Tag `3`) | Blocked (`UninitializedAccount`) | `7,372 CUs` | Rejects execution downstream because `InitializeVault` aborted prior to writing the `LYNC_PQ1` account header. |
+
+### Architectural Implications
+- **Compiler Stack-Frame Diagnostics vs. Runtime Fault Attribution:** During SBF compilation of `fips204 v0.4.6`, LLVM reports stack frames far exceeding Solana's `4,096`-byte per-frame limit (including `29,176` bytes in `PublicKey::try_from_bytes` and `67,080` bytes in `fips204::ml_dsa::verify_internal`). While the `0x1ffffdfb0` guard-page access violation strongly indicates a stack-frame incompatibility in the key-deserialization path, identifying the exact faulting symbol at runtime requires SBF instruction-trace profiling.
+- **Path to Production On-Chain Verification:** Off-the-shelf stack-heavy Rust FIPS 204 implementations cannot execute directly inside Solana's `4 KB` SBF stack model. Production on-chain post-quantum custody requires either a proposed native verification interface (e.g., a `sol_ml_dsa_verify` precompile/syscall analogous to `Ed25519Program`) or a custom, heap-allocated, low-stack NTT verifier engineered specifically for SBF constraints.
